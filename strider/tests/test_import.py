@@ -3,7 +3,7 @@ import sys
 
 
 def test_strider_imports_and_lists_models_without_torch():
-    """``import strider`` and ``strider models`` must work where torch cannot be imported (the PIT containers)."""
+    """The PIT containers cannot import torch."""
     code = "import sys; sys.modules['torch'] = None; import strider.cli; strider.cli.main(['models'])"
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr

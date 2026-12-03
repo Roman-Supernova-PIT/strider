@@ -1,302 +1,194 @@
 import numpy as np
 import pytest
 
-from strider.preprocess import measured_error_scale, prepare, wavelength_grid
+from strider.preprocess import (
+    ROW_EDGES,
+    NoLevelError,
+    Rows,
+    fill_seed,
+    network_rows,
+    rows,
+    series_rows,
+    snr_per_100A,
+    transient_level,
+)
 
-SETTINGS = {"wavelength_grid": {"minimum": 7500.0, "maximum": 18175.0, "bins": 64, "spacing": "log"}}
+# the wavelength bins, the time-series network's input and the S/N per 100 Å
+
+PROFILE = np.linspace(2.0, 1.0, 70)  # an error profile for the 70 wavelength bins
 
 
-def visit(low=7400.0, high=18300.0, pixels=120, seed=0):
-    rng = np.random.default_rng(seed)
-    wavelength = np.geomspace(low, high, pixels)  # log-uniform, as the prism's pixels widen to the red
-    return wavelength, 1.0 + 0.1 * rng.normal(size=pixels), np.full(pixels, 0.1) + 0.01 * rng.random(pixels)
+def spectra(levels=(1.0, 1.0, 0.5), unit=1.0, pixels=200, seed=0, red=17900.0):
+    """Prism spectra from 7500 Å to ``red``, 5 days apart, the k-th with flux 3 (k + 1) and errors about
+    ``levels[k]`` times the profile on the bins."""
+    wavelength = np.geomspace(7500.0, red, pixels)
+    shape = np.interp(wavelength, np.geomspace(7600.0, 17800.0, 70), PROFILE) * np.sqrt(2.8)
+    parts = []
+    for k, level in enumerate(levels):
+        error = level * shape
+        flux = 3.0 * (k + 1) + error * np.random.default_rng([seed, k]).normal(size=pixels)
+        parts.append((wavelength, unit * flux, unit * error, 61000.0 + 5 * k))
+    return [list(x) for x in zip(*parts)]
 
 
-def test_errors_are_required():
-    wavelength, flux, _ = visit()
+def gapped(levels=(1.0, 1.0, 0.5), unit=1.0, seed=0):
+    wavelength, flux, error, mjd = spectra(levels, unit, seed=seed)
+    gap = (wavelength[0] > 12000.0) & (wavelength[0] < 13000.0)
+    return rows(wavelength, flux, error, mjd, [gap, None, None])
+
+
+def test_a_spectrums_rows_are_its_series_rows_in_float32_and_spectra_come_in_date_order():
+    wavelength, flux, error, mjd = spectra()
+    order = [2, 0, 1]
+    found = rows(*([part[i] for i in order] for part in (wavelength, flux, error, mjd)))
+    assert found.mjd.tolist() == sorted(mjd) and found.used.tolist() == [1, 2, 0]
+    expected = series_rows(wavelength[0], flux[0], error[0], np.ones(200, bool), ROW_EDGES)
+    for got, want in zip((found.flux[0], found.error[0], found.wave[0]), expected):
+        assert got.dtype == np.float32
+        np.testing.assert_array_equal(got, want.astype(np.float32))
+
+
+def test_a_spectrum_with_fewer_than_20_rows_is_dropped_and_reported():
+    wavelength, flux, error, mjd = spectra()
+    short = np.where(wavelength[1] < 9000.0, error[1], np.nan)
+    found = rows(wavelength, flux, [error[0], short, error[2]], mjd)
+    assert found.used.tolist() == [0, 2]
+    assert found.dropped == {1: "fills fewer than 20 of the 70 wavelength bins from 7600 to 17800 Å"}
+    with pytest.raises(ValueError, match="no spectrum fills 20 of the 70 wavelength bins"):
+        rows([wavelength[1]], [flux[1]], [short], [mjd[1]])
+    for unit in (1e-4, 1e4):  # microns, and Å read as microns
+        with pytest.raises(ValueError, match=r"all outside that range: check their unit \(--wavelength-unit"):
+            rows([wavelength[0] * unit], [flux[0]], [error[0]], [mjd[0]])
     with pytest.raises(ValueError, match="errors are required"):
-        prepare([wavelength], [flux], None, [0.0], settings=SETTINGS)
+        rows(wavelength, flux, None, mjd)
 
 
-def test_a_visit_on_the_model_grid_keeps_its_values():
-    grid = wavelength_grid(SETTINGS)
-    flux, error = np.linspace(1.0, 2.0, len(grid)), np.full(len(grid), 0.5)
-    prepared = prepare([grid], [flux], [error], [61000.0], settings=SETTINGS)
-    np.testing.assert_allclose(prepared.flux[0], flux / 0.5, rtol=1e-6)
-    np.testing.assert_allclose(prepared.log_error[0], 0.0, atol=1e-5)  # the wavelengths are float32
-    assert prepared.measured.all() and prepared.scale[0] == 0.5 and prepared.days[0] == 0.0
+def test_the_time_series_rows_do_not_depend_on_the_flux_unit():
+    base = network_rows(rows(*spectra()), PROFILE)
+    for unit in (2.0**-60, 2.0**40):  # powers of two, so every rescaled value is exact
+        scaled = network_rows(rows(*spectra(unit=unit)), PROFILE)
+        np.testing.assert_array_equal(scaled[0], base[0])
+        np.testing.assert_array_equal(scaled[1], base[1])
+    assert (base[1] == PROFILE).all()
 
 
-def test_a_visit_missing_much_of_the_range_is_dropped_and_reported():
-    full, short = visit(), visit(low=8200.0)
-    prepared = prepare(*zip(full, short), [0.0, 3.0], settings=SETTINGS)
-    assert list(prepared.visits) == [0]
-    assert prepared.dropped[1] == (
-        "covers 8172-18362 Å, and STRIDER needs a visit to reach from 7634 Å or below to 17856 Å or above"
+def test_one_factor_for_the_transient_keeps_its_spectras_relative_brightness():
+    found = rows(*spectra(levels=(1.0, 1.0, 0.5)))
+    band = (found.wave >= 10000.0) & (found.wave <= 16000.0)
+    levels = [np.median(e[b] / PROFILE[b]) for e, b in zip(found.error.astype(float), band)]
+    assert levels[2] == pytest.approx(0.5 * levels[0], rel=1e-6)
+    assert transient_level(found, PROFILE) == np.median(levels)
+    flux, _ = network_rows(found, PROFILE)
+    np.testing.assert_array_equal(flux, found.flux.astype(float) / np.median(levels))
+    as_given, _ = network_rows(found, PROFILE, factor=1.0)
+    np.testing.assert_array_equal(as_given, found.flux.astype(float))
+
+
+def test_rows_without_a_value_are_filled_with_noise_at_the_profile_seeded_by_the_rows():
+    found = gapped()
+    empty = ~np.isfinite(found.flux)
+    assert empty[0].sum() > 3 and not empty[1:].any()
+    flux, error = network_rows(found, PROFILE, factor=1.0)
+    assert np.isfinite(flux).all() and (error == PROFILE).all()
+    np.testing.assert_array_equal(flux[~empty], found.flux[~empty].astype(float))
+    noise = PROFILE * np.random.default_rng(found.seed).standard_normal(found.flux.shape)
+    np.testing.assert_array_equal(flux[empty], noise[empty])
+    np.testing.assert_array_equal(network_rows(gapped(), PROFILE, factor=1.0)[0], flux)
+    assert gapped(levels=(1.0, 1.0, 0.6)).seed != found.seed
+
+
+@pytest.mark.parametrize("unit", [1e-17, 3.0, 1e3])
+def test_the_fill_does_not_depend_on_the_flux_unit(unit):
+    """Not only for powers of two: the seed comes from the bins before they are rounded to float32."""
+    for seed in range(20):
+        found, scaled = gapped(seed=seed), gapped(unit=unit, seed=seed)
+        assert scaled.seed == found.seed == fill_seed(found.mjd, *(x.astype(float) for x in (found.flux, found.error)))
+        empty = ~np.isfinite(found.flux)
+        flux, scaled_flux = network_rows(found, PROFILE)[0], network_rows(scaled, PROFILE)[0]
+        np.testing.assert_array_equal(scaled_flux[empty], flux[empty])
+        np.testing.assert_allclose(scaled_flux[~empty], flux[~empty], rtol=1e-6)
+
+
+def test_the_fill_is_the_same_in_a_new_process():
+    import subprocess
+    import sys
+
+    code = (
+        "from strider.tests.test_preprocess import PROFILE, gapped; from strider.preprocess import network_rows; "
+        "print(network_rows(gapped(), PROFILE)[0].tobytes().hex())"
     )
-    with pytest.raises(ValueError, match="no usable visit"):
-        prepare(*zip(short), [0.0], settings=SETTINGS)
-    wavelength, flux, error = full
-    with pytest.raises(ValueError, match="17856 Å or above; its wavelengths look like µm"):
-        prepare([wavelength / 1e4], [flux], [error], [0.0], settings=SETTINGS)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+    assert out == network_rows(gapped(), PROFILE)[0].tobytes().hex()
 
 
-def test_a_visit_a_little_short_is_kept_with_the_grid_it_misses_unmeasured():
-    """Up to COVERAGE_SHORTFALL of the grid's ln λ span may be missing at each end; the grid it misses is masked and
-    the rest is as for the same pixels on a visit that covers the grid."""
-    grid = wavelength_grid(SETTINGS)
-    extent = np.log(grid[-1] / grid[0])
-    full = visit(low=7000.0, high=19000.0, pixels=400)
-    wavelength, flux, error = full
-    for low, high in [(7531.0, 18150.0), (grid[0] * np.exp(0.019 * extent), grid[-1] * np.exp(-0.019 * extent))]:
-        keep = (wavelength > low) & (wavelength < high)
-        short = prepare([wavelength[keep]], [flux[keep]], [error[keep]], [0.0], settings=SETTINGS)
-        whole = prepare([wavelength], [flux], [error], [0.0], settings=SETTINGS)
-        inside = (grid > wavelength[keep][1]) & (grid < wavelength[keep][-2])
-        assert not short.measured[0][grid < wavelength[keep][0]].any()
-        assert not short.measured[0][grid > wavelength[keep][-1]].any()
-        assert short.measured[0][inside].all()
-        np.testing.assert_allclose(
-            short.flux[0][inside] * short.scale[0], whole.flux[0][inside] * whole.scale[0], rtol=1e-6
-        )
-    keep = wavelength > grid[0] * np.exp(0.025 * extent)
-    with pytest.raises(ValueError, match="needs a visit to reach from 7634 Å or below"):
-        prepare([wavelength[keep]], [flux[keep]], [error[keep]], [0.0], settings=SETTINGS)
-
-
-def test_a_short_visit_is_the_same_visit_with_the_pixels_it_lacks_masked():
-    """At an end a visit falls short of, nothing beyond its last pixel is measured: as if those pixels were masked."""
-    grid = wavelength_grid(SETTINGS)
-    extent = np.log(grid[-1] / grid[0])
-    wavelength, flux, error = visit(pixels=400)
-    for keep in (wavelength < grid[-1] * np.exp(-0.019 * extent), wavelength > grid[0] * np.exp(0.019 * extent)):
-        short = prepare([wavelength[keep]], [flux[keep]], [error[keep]], [0.0], settings=SETTINGS)
-        masked = prepare([wavelength], [flux], [error], [0.0], [~keep], settings=SETTINGS)
-        for name in ("flux", "log_error", "measured", "scale"):
-            np.testing.assert_array_equal(getattr(short, name), getattr(masked, name))
-
-
-def test_a_visit_padded_with_zeros_is_the_visit():
-    """Fixed-length arrays padded with zero wavelength, flux and error: the padding is ignored."""
-    wavelength, flux, error = visit()
-    padded = prepare(
-        [np.r_[np.zeros(5), wavelength]],
-        [np.r_[np.zeros(5), flux]],
-        [np.r_[np.zeros(5), error]],
-        [0.0],
-        settings=SETTINGS,
+@pytest.mark.parametrize("mjd", [[61000.0, 61005.0, 61010.0], [-10.0, -3.0, 4.0]])
+def test_a_row_with_a_vast_error_and_no_significant_flux_is_read_as_a_row_without_a_value(mjd):
+    """Dates may be any days, such as days from peak."""
+    wavelength, flux, error, _ = spectra()
+    red = wavelength[0] > 17000.0
+    found = rows(
+        wavelength,
+        [flux[0], np.where(red, 1e8 * error[1], flux[1]), flux[2]],
+        [np.where(red, 1e7 * error[0], error[0]), np.where(red, 1e7 * error[1], error[1]), error[2]],
+        mjd,
     )
-    plain = prepare([wavelength], [flux], [error], [0.0], settings=SETTINGS)
-    for name in ("flux", "log_error", "measured", "scale"):
-        np.testing.assert_array_equal(getattr(padded, name), getattr(plain, name))
+    flux_rows, _ = network_rows(found, PROFILE, factor=1.0)
+    replaced = found.error[0] > 10 * PROFILE
+    assert replaced.sum() >= 2
+    noise = PROFILE * np.random.default_rng(int(round(mjd[0] * 1e6)) % 2**64).standard_normal(70)
+    np.testing.assert_array_equal(flux_rows[0][replaced], noise[replaced])
+    kept = found.error[1] > 10 * PROFILE  # a bin with significant flux keeps it
+    assert kept.sum() >= 2
+    np.testing.assert_array_equal(flux_rows[1][kept], found.flux[1][kept].astype(float))
 
 
-def test_pixels_flagged_bad_are_masked_and_the_visit_kept():
-    """Every grid point whose interpolation touches a bad pixel is masked; the rest is unchanged."""
-    wavelength, flux, _ = visit()
-    error = np.full(len(flux), 0.1)
-    bad_flux, bad_error = flux.copy(), error.copy()
-    bad_flux[20], bad_error[30] = np.nan, 0.0
-    mask = np.zeros(len(flux), bool)
-    mask[[0, 60, 61, 62]] = True  # one below the range, and three in a row
-    found = prepare([wavelength], [bad_flux], [bad_error], [0.0], [mask], settings=SETTINGS)
-    clean = prepare([wavelength], [flux], [error], [0.0], settings=SETTINGS)
-    grid = wavelength_grid(SETTINGS)
-    upper = np.clip(np.searchsorted(wavelength.astype(np.float32), grid), 1, len(wavelength) - 1)
-    touches = np.isin(upper - 1, [0, 20, 30, 60, 61, 62]) | np.isin(upper, [0, 20, 30, 60, 61, 62])
-    assert not found.dropped and touches.any()
-    np.testing.assert_array_equal(found.measured[0], ~touches)
-    np.testing.assert_array_equal(found.flux[0][~touches], clean.flux[0][~touches])
-    np.testing.assert_array_equal(found.flux[0][touches], 0.0)
+def test_the_snr_per_100A_is_the_band_integral_of_the_coadd_over_root_60():
+    rng = np.random.default_rng(4)
+    wavelength = np.geomspace(7400.0, 18300.0, 300)
+    flux = [1.0 + 0.3 * rng.normal(size=300) for _ in range(3)]
+    error = [0.5 + rng.random(300) for _ in range(3)]
+    use = [np.ones(300, bool)] + [rng.random(300) > 0.1 for _ in range(2)]
+    precision = sum(np.where(u, 1 / e**2, 0.0) for e, u in zip(error, use))
+    weighted = sum(np.where(u, f / e**2, 0.0) for f, e, u in zip(flux, error, use))
+    band = (wavelength >= 10000.0) & (wavelength <= 16000.0) & (precision > 0)
+    d = np.gradient(wavelength)[band]
+    integral = np.sum(d * weighted[band] / precision[band]) / np.sqrt(np.sum(d**2 / precision[band]))
+    expected = integral / np.sqrt(60.0)
+    assert snr_per_100A([wavelength] * 3, flux, error, use) == pytest.approx(expected, rel=1e-12)
+    tiny = snr_per_100A([wavelength] * 3, [f * 1e-19 for f in flux], [e * 1e-19 for e in error], use)
+    assert tiny == pytest.approx(expected, rel=1e-12)
+    shifted = [wavelength, wavelength + 0.2 * np.gradient(wavelength), wavelength]
+    assert snr_per_100A(shifted, flux, error, use) == pytest.approx(expected, rel=1e-12)
+    assert np.isnan(snr_per_100A([wavelength] * 3, flux, error, [u & (wavelength < 12500.0) for u in use]))
 
 
-def test_visits_are_put_in_time_order():
-    first, second = visit(seed=1), visit(seed=2)
-    prepared = prepare(*zip(second, first), [60010.0, 60000.0], settings=SETTINGS)
-    assert list(prepared.visits) == [1, 0]
-    np.testing.assert_array_equal(prepared.days, [0.0, 10.0])
-    alone = prepare(*zip(first), [60000.0], settings=SETTINGS)
-    np.testing.assert_array_equal(prepared.flux[0], alone.flux[0])
+def test_spectra_covering_less_than_90_percent_of_1_to_1_6_microns_have_no_snr_per_100A():
+    rng = np.random.default_rng(5)
+    wavelength = np.geomspace(7400.0, 18300.0, 300)
+    flux, error = 2.0 + rng.normal(size=300), np.full(300, 1.0)
+    blue, red = wavelength < 12000.0, wavelength >= 12000.0  # the blue part has more pixels
+    whole = snr_per_100A([wavelength], [flux], [error], [np.ones(300, bool)])
+    halves = [(wavelength[m], flux[m], error[m], np.ones(m.sum(), bool)) for m in (blue, red)]
+    assert np.isnan(snr_per_100A(*zip(halves[0])))
+    short = wavelength < 13000.0
+    assert np.isnan(snr_per_100A([wavelength[short]], [flux[short]], [error[short]], [np.ones(short.sum(), bool)]))
+    assert snr_per_100A(*zip(*halves)) == pytest.approx(whole, rel=1e-3)  # the red half's pixels are kept
 
 
-def test_visits_must_agree():
-    wavelength, flux, error = visit()
-    with pytest.raises(ValueError, match="same number of visits"):
-        prepare([wavelength], [flux], [error], [0.0, 1.0], settings=SETTINGS)
-    with pytest.raises(ValueError, match="must have the same length"):
-        prepare([wavelength], [flux[:-1]], [error], [0.0], settings=SETTINGS)
+def test_the_rows_give_the_snr_per_100A_of_the_spectra_used():
+    wavelength, flux, error, mjd = spectra()
+    found = rows(wavelength, flux, error, mjd)
+    assert found.snr_per_100A == snr_per_100A(wavelength, flux, error, [np.ones(200, bool)] * 3) > 0
 
 
-def test_one_grid_for_every_visit_or_a_list_per_visit_and_nothing_else():
-    wavelength, flux, error = visit()
-    shared = prepare(wavelength, [flux, flux + 1.0], [error, error], [0.0, 1.0], settings=SETTINGS)
-    separate = prepare([wavelength] * 2, [flux, flux + 1.0], [error, error], [0.0, 1.0], settings=SETTINGS)
-    np.testing.assert_array_equal(shared.flux, separate.flux)
-    with pytest.raises(ValueError, match="flux must be a list with one 1-d array per visit"):
-        prepare(wavelength, flux, error, [0.0], settings=SETTINGS)
-    with pytest.raises(ValueError, match="same number of visits"):
-        prepare([wavelength], [flux, flux], [error, error], [0.0, 1.0], settings=SETTINGS)
-
-
-def test_the_band_fluxes_and_the_seed_come_from_the_data():
-    (wavelength, flux, error), other = visit(), visit(seed=1)
-    profile = (wavelength, np.full(len(wavelength), 0.1))
-    prepared = prepare(
-        [wavelength] * 2, [flux, other[1]], [error, other[2]], [5.0, 1.0], settings=SETTINGS, profile=profile
-    )
-    assert prepared.mjd.tolist() == [1.0, 5.0] and prepared.band_flux.shape == prepared.band_error.shape == (2, 4)
-    np.testing.assert_allclose(prepared.band_flux, 1.0, atol=0.05)
-    assert np.isnan(prepare([wavelength], [flux], [error], [0.0], settings=SETTINGS).band_flux).all()
-
-    def seed(unit=1.0, spread=1.0, dates=(0.0, 1.0)):
-        return prepare(
-            [wavelength] * 2,
-            [unit * flux, unit * other[1]],
-            [unit * error, unit * spread * other[2]],
-            dates,
-            settings=SETTINGS,
-        ).seed
-
-    assert seed(unit=1e3) == seed() == seed(dates=(10.0, 11.0))
-    assert len({seed(), seed(spread=1.01), seed(dates=(0.0, 2.0))}) == 3
-
-
-def test_edge_cases_of_the_input():
-    import warnings
-
-    pandas = pytest.importorskip("pandas")
-    wavelength, flux, error = visit()
-    with pytest.raises(ValueError, match="no visit given"):
-        prepare([], [], [], [], settings=SETTINGS)
-    series = prepare(
-        pandas.Series(wavelength, index=range(7, 127)),
-        [flux],
-        [error],
-        pandas.Series([1.0], index=[3]),
-        settings=SETTINGS,
-    )
-    np.testing.assert_array_equal(series.flux, prepare([wavelength], [flux], [error], [1.0], settings=SETTINGS).flux)
-
-    inside = (wavelength > 7450.0) & (wavelength < 18250.0)
-    found = prepare([wavelength] * 2, [flux] * 2, [error] * 2, [0.0, 1.0], [inside, None], settings=SETTINGS)
-    assert found.dropped == {0: "has no two neighbouring usable pixels in the model's wavelength range"}
-    assert list(found.visits) == [1]
-
-    sentinel = error.copy()
-    sentinel[30:40] = -1e300
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        assert not prepare([wavelength], [flux], [sentinel], [0.0], settings=SETTINGS).dropped
-
-
-def test_the_signal_to_noise_is_the_median_of_the_visits_combined_on_their_own_pixels():
-    wavelength, _, error = visit()
-    flux = 3.0 * error
-    flux[:3] = flux[-3:] = 1e3  # the ends, outside the range less 5% of it, do not count
-    prepared = prepare([wavelength] * 2, [flux] * 2, [error] * 2, [0.0, 5.0], settings=SETTINGS)
-    assert prepared.signal_to_noise == pytest.approx(3.0 * np.sqrt(2.0), rel=1e-6)
-    masked = prepare(
-        [wavelength] * 2, [flux] * 2, [error] * 2, [0.0, 5.0], [None, np.arange(120) < 60], settings=SETTINGS
-    )
-    assert list(masked.visits) == [0, 1] and 3.0 < masked.signal_to_noise < 3.0 * np.sqrt(2.0)
-
-
-@pytest.mark.parametrize("seed", range(5))
-def test_on_one_shared_grid_the_signal_to_noise_is_the_direct_coadd(seed):
-    """Visits on one grid, with masked pixels: the median over the trimmed range of the inverse-variance coadd's
-    S/N per pixel, the pixels whose combined error is over 3 times the median left out."""
-    rng = np.random.default_rng(seed)
-    wavelength, _, _ = visit()
-    flux = [1.0 + 0.3 * rng.normal(size=120) for _ in range(3)]
-    error = [0.1 + 0.2 * rng.random(120) for _ in range(3)]
-    masks = [rng.random(120) < 0.2 for _ in range(3)]
-    prepared = prepare([wavelength] * 3, flux, error, [0.0, 4.0, 9.0], masks, settings=SETTINGS)
-    precision = sum(np.where(m, 0.0, 1.0 / e**2) for e, m in zip(error, masks))
-    weighted = sum(np.where(m, 0.0, f / e**2) for f, e, m in zip(flux, error, masks))
-    grid = wavelength_grid(SETTINGS)
-    low, high = np.log(grid[0]), np.log(grid[-1])
-    inside = (
-        (wavelength >= np.exp(low + 0.05 * (high - low)))
-        & (wavelength <= np.exp(high - 0.05 * (high - low)))
-        & (precision > 0)
-    )
-    combined = 1.0 / np.sqrt(precision[inside])
-    kept = combined <= 3.0 * np.median(combined)
-    expected = np.median(weighted[inside][kept] / np.sqrt(precision[inside][kept]))
-    assert prepared.signal_to_noise == pytest.approx(expected, rel=1e-5)
-
-
-def test_the_signal_to_noise_combines_visits_whose_pixels_are_shifted_by_less_than_half_a_pixel():
-    wavelength, _, error = visit()
-    flux = 3.0 * error
-    shifted = wavelength + 0.2 * np.gradient(wavelength)  # each visit's own wavelength solution
-    same = prepare([wavelength] * 2, [flux] * 2, [error] * 2, [0.0, 5.0], settings=SETTINGS)
-    moved = prepare([wavelength, shifted], [flux] * 2, [error] * 2, [0.0, 5.0], settings=SETTINGS)
-    assert moved.signal_to_noise == pytest.approx(same.signal_to_noise, rel=1e-6)
-
-
-def noisy(scale, lines=0.0, visits=20, pixels=1000, seed=3):
-    """Visits with errors of 0.1 and white noise ``scale`` times larger, on a faint continuum (S/N 0.1), with sharp
-    lines of peak ``lines`` every 10 pixels over the first 40% of the spectrum; pixels shuffled."""
-    rng = np.random.default_rng(seed)
-    wavelength, index = np.geomspace(7400.0, 18300.0, pixels), np.arange(pixels)
-    shape = 0.01 + lines * sum(
-        np.exp(-0.5 * ((index - centre) / 1.5) ** 2) for centre in range(5, int(0.4 * pixels), 10)
-    )
-    order = rng.permutation(pixels)  # the scale is measured in wavelength order, whatever order the pixels come in
-    flux = [(shape + 0.1 * scale * rng.normal(size=pixels))[order] for _ in range(visits)]
-    return [wavelength[order]] * visits, flux, [np.full(pixels, 0.1)] * visits
-
-
-@pytest.mark.parametrize("scale", [1.25, 1.5, 2.0])
-def test_the_measured_error_scale_recovers_white_noise_larger_than_the_errors(scale):
-    assert measured_error_scale(*noisy(scale)) == pytest.approx(scale, rel=0.03)
-
-
-def test_the_measured_error_scale_never_shrinks_the_errors_or_reads_bright_lines_as_noise():
-    assert 1.0 <= measured_error_scale(*noisy(1.0)) < 1.03
-    assert measured_error_scale(*noisy(0.5)) == 1.0
-    # sharp lines at a peak S/N of 100 over 40% of the spectrum would read about 2 without the safeguard
-    assert measured_error_scale(*noisy(1.0, lines=10.0)) == pytest.approx(1.0, abs=0.03)
-    assert measured_error_scale(*noisy(1.25, lines=10.0)) == pytest.approx(1.25, rel=0.03)
-
-
-def test_the_measured_error_scale_leaves_out_masked_and_unusable_pixels():
-    rng = np.random.default_rng(3)
-    wavelength = np.geomspace(7400.0, 18300.0, 1000)
-    flux = 0.01 + 0.125 * rng.normal(size=1000)  # errors 0.1, noise 1.25 times larger
-    error = np.full(1000, 0.1)
-    bad = np.zeros(1000, bool)
-    bad[200:600] = True
-    wild = np.where(bad, 1e3 * rng.normal(size=1000), flux)
-    expected = measured_error_scale([wavelength], [flux], [error], [bad])
-    assert expected > 1.1
-    assert measured_error_scale([wavelength], [wild], [error], [bad]) == expected
-    assert measured_error_scale([wavelength], [wild], [np.where(bad, 0.0, error)]) == expected
-    assert measured_error_scale([wavelength], [wild], [np.where(bad, -0.1, error)]) == expected
-
-
-def test_the_measured_error_scale_needs_twenty_ratios():
-    assert measured_error_scale(*noisy(3.0, visits=1, pixels=23)) == 1.0  # 19 ratios
-    assert measured_error_scale(*noisy(3.0, visits=1, pixels=24)) > 2.0  # 20 ratios
-
-
-def test_visits_on_one_date_with_the_same_flux_are_ordered_by_their_errors():
-    wavelength, flux, error = visit()
-    one, other = ([error, 1.5 * error], [1.5 * error, error])
-    first, second = (
-        prepare([wavelength] * 2, [flux, flux], errors, [0.0, 0.0], settings=SETTINGS) for errors in (one, other)
-    )
-    assert first.visits.tolist() == second.visits.tolist()[::-1] and first.seed == second.seed
-    np.testing.assert_array_equal(first.log_error, second.log_error)
-
-
-def test_the_order_of_visits_on_one_date_does_not_depend_on_the_error_scale():
-    wavelength, flux, error = (parts[:3] for parts in noisy(1.0, visits=3, pixels=400))
-    dates = [61000.0, 61000.0, 61005.0]
-    base = prepare(wavelength, flux, error, dates, settings=SETTINGS)
-    for scale in np.arange(1.01, 1.51, 0.01):
-        scaled = prepare(
-            wavelength, flux, [part * scale for part in error], dates, settings=SETTINGS, error_scale=scale
-        )
-        assert scaled.visits.tolist() == base.visits.tolist()
+def test_a_transient_without_a_row_from_1_to_1_6_microns_has_no_level_and_only_the_fit_can_read_it():
+    found = rows(*spectra(red=9990.0, pixels=120))
+    assert len(found.mjd) == 3 and np.isnan(found.snr_per_100A)
+    with pytest.raises(NoLevelError, match="flux level is unknown"):
+        transient_level(found, PROFILE)
+    with pytest.raises(NoLevelError):
+        network_rows(found, PROFILE)
+    assert issubclass(NoLevelError, ValueError) and np.isfinite(network_rows(found, PROFILE, factor=1.0)[0]).all()
+    wave = np.where(found.wave < 10000.0, found.wave, np.nan)
+    with pytest.raises(NoLevelError):
+        transient_level(Rows(found.mjd, found.flux, found.error, wave, found.used, found.seed), PROFILE)

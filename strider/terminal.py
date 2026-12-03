@@ -1,5 +1,6 @@
-"""How ``strider classify`` looks: a live line while it runs, and each result as a ruled report. In a terminal it uses
-colour, unless NO_COLOR is set; written to a file or a log, it is plain text."""
+"""How ``strider classify`` looks: a line naming STRIDER and the model, a live line while it runs, and each result as
+a framed report. In a UTF-8 terminal without NO_COLOR it uses colour and a few symbols; written to a file, a pipe or a
+log, it is plain ASCII text, each report exactly as `strider.Classification.report` gives it."""
 
 import logging
 import os
@@ -9,15 +10,16 @@ import threading
 import time
 import warnings
 
-from .io import _tier
+from .io import INDENT, LABEL, WIDTH, _render
 from .model import _duration
 
-WIDTH = 79
-RULE, TICK, CROSS, ARROW, SPINNER = "─", "✓", "✗", "→", "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-BOLD, DIM, RED, GREEN, YELLOW, CYAN = "1", "2", "31", "32", "33", "36"
-STRENGTH = {"high": GREEN, "medium": YELLOW, "low": RED}
-TIER = {"green": GREEN, "yellow": YELLOW, "orange": "38;5;166", "red": RED}  # the match's colours, and orange
-GAP = "   "  # between items on a line
+STAR, DOUBLE, SINGLE, TICK, CROSS, ARROW = "✦", "═", "─", "✓", "✗", "→"
+BOLD, DIM = "1", "2"
+# 256-colour codes that read on light and dark backgrounds: the rules and the star, the levels and the notes
+RULE, HIGH, MEDIUM, LOW, NOTE = "38;5;137", "38;5;71", "38;5;178", "38;5;166", "38;5;172"
+LEVEL = {"high": HIGH, "medium": MEDIUM, "low": LOW}
+GAP = "   "  # between items on a plain line
+DEVICES = {"cpu": "CPU", "cuda": "NVIDIA GPU", "mps": "Mac GPU"}
 
 
 def interactive():
@@ -26,62 +28,116 @@ def interactive():
 
 
 class Style:
-    """Colour for one stream: only in a terminal, and not with NO_COLOR set."""
+    """How to write to one stream: ``fancy``, with colour and symbols, only in a terminal that takes UTF-8, with
+    NO_COLOR unset and TERM not dumb; otherwise plain ASCII text."""
 
     def __init__(self, stream):
-        self.colour = stream.isatty() and "NO_COLOR" not in os.environ
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        self.fancy = (
+            stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb" and encoding == "utf8"
+        )
 
     def __call__(self, text, *codes):
-        return f"\033[{';'.join(codes)}m{text}\033[0m" if self.colour and codes else text
+        return f"\033[{';'.join(codes)}m{text}\033[0m" if self.fancy and codes else text
+
+    def glyph(self, symbol, plain=""):
+        """``symbol`` in a fancy stream, else its plain form."""
+        return symbol if self.fancy else plain
+
+    @property
+    def separator(self):
+        return " · " if self.fancy else GAP
 
 
-def report(result, name, style, figure=None):
-    """A result's report between two rules, indented, with its redshift range on a line of its own and, if given, the
-    file of its figure. The top class is green, yellow, orange or red by its probability (`strider.io._tier`), and
-    the match green, yellow or red."""
-    label = f" {name} "
-    label = label if len(label) <= WIDTH - 6 else label[: WIDTH - 8] + "… "
-    lines = [style(RULE * 2, DIM) + style(label, BOLD) + style(RULE * (WIDTH - 2 - len(label)), DIM)]
-    current = None  # the label a line without one continues
-    for line in result.report(name).splitlines()[1:]:
-        key, value = line[:10].strip(), line[10:]
-        current = key or current
-        if current == "Redshift":
-            value, _, interval = value.partition(", ")
-            lines += [_line(style, key, value), _line(style, "", interval)]
-            continue
-        if current == "Class":
-            top, _, rest = value.partition(GAP)
-            value = style(top, TIER[_tier(result._ranked()[0][1])], BOLD) + (GAP + rest if rest else "")
-        elif current == "Match":
-            value = ", ".join(_match_part(style, part) for part in value.split(", "))
-        elif current == "Checks":
-            value = style(value, YELLOW)
-        lines.append(_line(style, key, value))
-    lines.append(style(RULE * WIDTH, DIM))
+def banner(style, model, device="cpu"):
+    """The line above a run: STRIDER's version, the model and where it runs."""
+    from . import __version__
+
+    name, _, version = model.rpartition("-")
+    model = f"{name} {version}" if name and version[:1].isdigit() else model
+    parts = [f"STRIDER {__version__}", model, DEVICES[device]]
+    if not style.fancy:
+        return GAP.join(parts)
+    return style(STAR, RULE) + " " + style(parts[0], BOLD) + style(" · " + " · ".join(parts[1:]), DIM)
+
+
+def report(result, name, style, figure=None, full=False):
+    """A result's summary, or with ``full`` its report, the file of its figure if given, and its build-up if it has
+    one. Plain, it is the result's own text; fancy, it is framed by double rules under a star and the name, the class
+    confidence green, ochre or rust for high, medium or low, and the warnings and notes amber."""
+    name = str(name)
+    if not style.fancy:
+        text = result.report(name) if full else "\n".join([result.summary(name), *result._build_up_lines()])
+        return text if figure is None else f"{text}\n{' ' * INDENT}{'Figure':<{LABEL}}{figure}"
+    paint = _painter(style)
+    title = name if len(name) <= WIDTH - 8 else name[: WIDTH - 9] + "…"
+    lines = [style(STAR, RULE) + " " + style(title, BOLD) + " " + style(DOUBLE * (WIDTH - 3 - len(title)), RULE)]
+    lines += _render(result._summary_rows(), plain=False, paint=paint)
+    if full:
+        lines += ["", *result._detail_lines(plain=False, paint=paint)]
+    lines += result._build_up_lines(plain=False, paint=paint)
+    lines.append(style(DOUBLE * WIDTH, RULE))
     if figure is not None:
-        lines.append(_line(style, "Figure", str(figure)))
+        lines.append(" " * INDENT + style(f"{'FIGURE':<{LABEL}}", DIM) + str(figure))
     return "\n".join(lines)
 
 
-def _line(style, key, value):
-    return "   " + style(f"{key:<10}", DIM) + value
+def _painter(style):
+    """How a fancy report colours each part of a row (`strider.io._render`)."""
+
+    def paint(text, part, tone):
+        if part == "head":  # the details' heading, on a single rule
+            text = text if len(text) <= WIDTH - 4 else text[: WIDTH - 5] + "…"
+            fill = WIDTH - len(text) - 4
+            return (
+                style(SINGLE * 2, RULE)
+                + " "
+                + style(text, BOLD)
+                + (" " + style(SINGLE * fill, RULE) if fill > 0 else "")
+            )
+        if part == "label":
+            return style(text, DIM)
+        if part == "value":
+            return (
+                style(text, LEVEL[tone], BOLD)
+                if tone in LEVEL
+                else style(text, NOTE)
+                if tone in ("note", "warning")
+                else style(text, DIM)
+                if tone == "quiet"
+                else style(text, BOLD)
+            )
+        if part == "context":
+            return style(text, NOTE) if tone == "warning" else style(text, DIM)
+        return text
+
+    return paint
 
 
-def _match_part(style, part):
-    """The match strength in its colour; a warning in yellow."""
-    return style(part, STRENGTH[part], BOLD) if part in STRENGTH else style(part, YELLOW)
-
-
-def finished(style, done, failed, seconds, output=None, held=None):
-    """The line that ends a run: how many this session classified and failed, how long it took, where to, and how
-    many the file ``held`` in all when that is more (a resumed run)."""
+def finished(style, done, failed, seconds, output=None, held=None, memory_mb=None, device=None):
+    """The line that ends a run: how many this session classified and failed, how long it took, where to, how
+    many the file ``held`` in all when that is more (a resumed run), the most memory a process used and the device."""
     noun = "" if output is not None else " transient" if done == 1 else " transients"
     counts = f"{done}{noun} classified" + (f", {failed} failed," if failed else "")
-    line = style(TICK, GREEN, BOLD) + f" {counts} in {_duration(seconds)}"
+    line = (style(TICK, HIGH, BOLD) + " " if style.fancy else "") + f"{counts} in {_duration(seconds)}"
     if output is not None:
-        line += f" {ARROW} {output}" + (f" ({held} in the file)" if held is not None and held > done + failed else "")
+        arrow = style.glyph(ARROW, "->")
+        line += f" {arrow} {output}" + (f" ({held} in the file)" if held is not None and held > done + failed else "")
+    facts = [] if memory_mb is None else [f"at most {memory(memory_mb)} of memory"]
+    facts += [] if device is None else [DEVICES[device]]
+    if facts:
+        line += style("".join(style.separator + fact for fact in facts), DIM)
     return line
+
+
+def memory(mb):
+    """Memory in MB as text: 850 MB, or 4.6 GB from 1 GB."""
+    return f"{mb:.0f} MB" if round(mb) < 1000 else f"{mb / 1000:.1f} GB"
+
+
+def duration(seconds):
+    """A time as text: 0.42 s, 4.2 s, 42 s or 4 min 12 s (`strider.model._duration` from 10 s)."""
+    return f"{seconds:.2g} s" if seconds < 1 else f"{seconds:.1f} s" if seconds < 10 else _duration(seconds)
 
 
 class LiveLine(logging.Handler):
@@ -92,6 +148,7 @@ class LiveLine(logging.Handler):
         super().__init__(logging.DEBUG)
         self.verbose, self.name, self.workers, self.total = verbose, name, workers, total
         self.done = self.failed = 0
+        self.memory = None  # the most memory a process has used, in MB
         self.style = Style(sys.stderr)
         self.started = self.last = time.monotonic()  # the start, and when the last transient finished
         self.drawing = threading.Lock()
@@ -122,35 +179,36 @@ class LiveLine(logging.Handler):
             self.last = time.monotonic()
         self.done = getattr(record, "done", self.done)
         self.failed = getattr(record, "failed", self.failed)
+        self.memory = getattr(record, "peak_memory_mb", self.memory)
         if record.levelno >= logging.WARNING:
-            self._above(record.getMessage(), RED if record.levelno >= logging.ERROR else YELLOW)
+            self._above(record.getMessage(), LOW if record.levelno >= logging.ERROR else NOTE)
         elif record.levelno == logging.DEBUG and self.verbose:
             self._above(record.getMessage())
 
     def text(self):
-        """How far the run has got: how many are done (of how many, when known), failed, the time so far, the time
-        each takes, and the time left. The time each takes is measured when a transient finishes, and the time left
-        counts down from then."""
-        now = time.monotonic()
+        """How far the run has got: done (of how many, when known), failed, the time so far, the time each takes, and
+        the time left, counting down from when the last transient finished."""
+        now, join = time.monotonic(), self.style.separator.join
         took = now - self.started
         total = self.total if self.total is not None and self.total >= self.done else None
         if not self.done:
             if self.name:
-                return f"Classifying {self.name}{GAP}{_duration(took)}"
+                return join([f"Classifying {self.name}", _duration(took)])
             what = f"{total} transient{'s' if total != 1 else ''}" if total is not None else "transients"
             workers = f"{self.workers} worker{'s' if self.workers > 1 else ''}"
-            return f"Classifying {what} on {workers}{GAP}{_duration(took)}"
+            return join([f"Classifying {what} on {workers}", _duration(took)])
         each = (self.last - self.started) / self.done
-        parts = [f"{self.done} of {total} done" if total is not None else f"{self.done} done"]
+        count = self.done if total is None else f"{self.done}/{total}"
+        parts = [f"{count} transient{'s' if (total or self.done) != 1 else ''}"]
         parts += [f"{self.failed} failed"] if self.failed else []
-        parts += [_duration(took), f"{_duration(each)} each"]
+        parts += [_duration(took), f"{duration(each)} each"]
         if total is not None and total > self.done:
             left = each * (total - self.done) - (now - self.last)
-            parts.append(f"{_duration(left)} left" if left >= 1.0 else "finishing")
-        return GAP.join(parts)
+            parts.append(f"about {_duration(left)} left" if left >= 1.0 else "finishing")
+        return join(parts)
 
     def _warning(self, message, category, filename, lineno, file=None, line=None):
-        self._above(f"warning: {message}", YELLOW)
+        self._above(f"warning: {message}", NOTE)
 
     def _above(self, text, *codes):
         with self.drawing:
@@ -164,9 +222,8 @@ class LiveLine(logging.Handler):
                 self._draw()
 
     def _draw(self):
-        frame = SPINNER[int(10 * (time.monotonic() - self.started)) % len(SPINNER)]
         room = shutil.get_terminal_size().columns - 3  # never wrap, or the line cannot be redrawn in place
-        sys.stderr.write("\r\033[K" + self.style(frame, CYAN) + " " + self.text()[:room])
+        sys.stderr.write("\r\033[K" + self.style(self.style.glyph(STAR, "*"), RULE) + " " + self.text()[:room])
         sys.stderr.flush()
 
     def _clear(self):

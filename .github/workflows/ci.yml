@@ -1,4 +1,4 @@
-name: tests
+name: Tests
 
 on:
   push:
@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   test:
+    name: Tests (Python ${{ matrix.python-version }}${{ matrix.oldest && ', oldest PyTorch, NumPy, pooch and pyarrow' || '' }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -16,7 +17,7 @@ jobs:
           - python-version: "3.11"
           - python-version: "3.13"
           - python-version: "3.11"
-            oldest: true  # the oldest dependencies pyproject.toml allows
+            oldest: true  # the oldest PyTorch, NumPy, pooch and pyarrow that pyproject.toml allows
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -36,6 +37,7 @@ jobs:
         run: python -m pytest
 
   lint:
+    name: Style
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -47,7 +49,8 @@ jobs:
       - name: Check style
         run: ruff check strider && ruff format --check strider
 
-  extras:  # the optional features (SMDC files, evidence maps, redshift curves, plots, tables) and an installed copy
+  extras:  # the optional features (ECSV files, probability maps, redshift curves, results as a table) and an installed copy
+    name: Installed package with every extra
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -59,12 +62,12 @@ jobs:
           cache: pip
       - name: Install CPU PyTorch
         run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Install STRIDER with every extra, as a user would (not editable)
-        run: python -m pip install ".[io,test]" pandas
+      - name: Install STRIDER with every extra, not editable
+        run: python -m pip install ".[io,test]"
       - name: Run every test against the installed copy
         run: |
           cd "$RUNNER_TEMP"
-          python -m pytest --pyargs strider -p no:cacheprovider -o addopts=""
+          python -m pytest --pyargs strider -p no:cacheprovider
       - name: Check the installed command line
         run: |
           cd "$RUNNER_TEMP"

@@ -1,4 +1,5 @@
-"""The ``strider`` command: ``classify``, ``merge``, ``rerun``, ``info``, ``models`` and ``check``."""
+"""The ``strider`` command. Each subcommand checks its arguments, before the model loads where it can, then uses the
+Python interface."""
 
 import argparse
 import contextlib
@@ -11,6 +12,8 @@ import platform
 import signal
 import sys
 import time
+from dataclasses import replace
+from concurrent.futures.process import BrokenProcessPool
 from importlib.resources import files
 from pathlib import Path
 
@@ -27,53 +30,121 @@ from .io import (
     iter_spectra,
     read_spectra,
     read_transient,
+    select,
+    write_accumulation,
 )
 
 __all__ = ["main", "check_example", "example_results"]
 
 EXPECTED = files("strider") / "data" / "example_expected.json"
 TOLERANCE = 1e-4
+PEAK_TOLERANCE = 5e-3  # days: the joint spectral fit runs in 32-bit floats, whose sums differ a little between machines
+HOST_ERROR = 0.001  # a host redshift's error when --host-z gives none, as for a spectroscopic redshift
+# removed options, each refused with what replaced it
+REMOVED = {
+    "--batch": "transients are classified one at a time; --workers runs several at once",
+    "--full-scan": "there is one peak-date search",
+    "--error-scale": "the joint spectral fit scales each spectrum's errors itself",
+    "--light-curve-errors": "the joint spectral fit scales each spectrum's errors itself",
+    "--classes": "use --class, which takes one class or several",
+    "--class-prior": "use --class to choose classes; in Python, class_prior= sets how common each class is",
+    "--host-redshift-outlier": "use --host-z-wrong",
+    "--evidence-maps": "use --probability-maps",
+    "--save-every": "results are saved as the run goes, every 100 transients or 5 minutes",
+}
 
 
 def classify(args):
     source = Path(args.input)
     if not source.is_file():
         raise FileNotFoundError(f"no file of spectra at {source}")
-    output = None if args.output is None else Path(args.output)
+    job = None if args.job is None else checked_job(args.job)
+    if args.only is not None and args.omit is not None:
+        raise ValueError("give --only or --omit, not both")
+    if None not in (args.start, args.end) and args.start > args.end:
+        raise ValueError(f"--start {args.start} is after --end {args.end}")
+    if None not in (args.zmin, args.zmax) and args.zmin >= args.zmax:
+        raise ValueError(f"--zmin must be below --zmax, not {args.zmin} and {args.zmax}")
+    available(args.device)
+    if args.workers < 1:
+        raise ValueError("--workers needs at least 1")
+    if args.workers > 1 and args.device != "cpu":
+        raise ValueError(
+            f"--workers runs on CPU cores and does not go with --device {args.device}; use one run per GPU"
+        )
+    if args.max_spectra is not None and args.max_spectra < 1:
+        raise ValueError("--max-spectra needs at least 1")
+    if args.best is not None:
+        if args.best < 1:
+            raise ValueError("--best needs at least 1")
+        if args.max_spectra is not None:
+            raise ValueError("--best chooses spectra by S/N and --max-spectra by date; give one or the other")
+        if args.accumulate:
+            raise ValueError("--best chooses spectra by S/N and --accumulate adds them by date; give one or the other")
+    if args.host_z_wrong is not None and not 0 <= args.host_z_wrong < 1:
+        raise ValueError(f"--host-z-wrong is a chance from 0 up to 1, not {args.host_z_wrong}")
+    if args.resume and (args.probability_maps is not None or args.redshift_curves is not None):
+        raise ValueError("--resume continues the results only; leave out --probability-maps and --redshift-curves")
+    host = None if args.host_z is None else host_redshift(args.host_z)
+    drop = None if args.drop_spectra is None else spectrum_numbers(args.drop_spectra)
+    peak = (None, None) if args.peak_mjd is None else peak_mjd(args.peak_mjd)
+    output, folder = None if args.output is None else Path(args.output), None
+    if output is not None and is_folder(args.output):
+        folder = output
+        if not folder.parent.is_dir() or not os.access(folder.parent, os.W_OK):
+            raise ValueError(f"cannot write in {folder}: {folder.parent} does not exist or is not writable")
+        if folder.exists() and not folder.is_dir():
+            raise ValueError(f"cannot write in {folder}: it is a file")
+        output = folder / in_folder("results", ".parquet", job)
+        args.plot = str(folder) if args.plot == "." else args.plot
+    for option, name, ending in (
+        ("probability_maps", "probability_maps", ".h5"),
+        ("redshift_curves", "redshift_curves", ".hdf5"),
+    ):
+        if getattr(args, option) == "":
+            if folder is None:
+                raise ValueError(f"give --{option.replace('_', '-')} a file, or -o a folder to write it in")
+            setattr(args, option, str(folder / in_folder(name, ending, job)))
     if output is not None and output.suffix.lower() not in ResultsFile.FORMATS:
-        raise ValueError(f"cannot write results to {output}; give -o a file ending in {', '.join(ResultsFile.FORMATS)}")
+        raise ValueError(
+            f"cannot write results to {output}; give -o a folder, or a file ending in {', '.join(ResultsFile.FORMATS)}"
+            ". For a new folder whose name has a dot, end it with /"
+        )
     curves = RedshiftCurvesFile.FORMATS
     if args.redshift_curves is not None and Path(args.redshift_curves).suffix.lower() not in curves:
         raise ValueError(
             f"cannot write redshift curves to {args.redshift_curves}; give a file ending in {', '.join(curves)}"
         )
-    for path, option in (
-        (output, "-o"),
-        (args.evidence_maps, "--evidence-maps"),
-        (args.redshift_curves, "--redshift-curves"),
-    ):
-        if path is not None:
+    files = {"-o": output, "--probability-maps": args.probability_maps, "--redshift-curves": args.redshift_curves}
+    for option, path in files.items():
+        if path is not None and (folder is None or Path(path).parent != folder):  # the folder is checked above
             writable(Path(path), source, option)
-    chosen = [Path(p).resolve() for p in (output, args.evidence_maps, args.redshift_curves) if p is not None]
+    chosen = [Path(path).resolve() for path in files.values() if path is not None]
     if len(set(chosen)) < len(chosen):
-        raise ValueError("give -o, --evidence-maps and --redshift-curves different files")
-    if args.evidence_maps is not None:
-        needs("h5py", "writing evidence maps needs h5py: pip install h5py")
+        raise ValueError("give -o, --probability-maps and --redshift-curves different files")
+    if args.probability_maps is not None:
+        needs("h5py", "writing probability maps needs h5py: pip install h5py")
     if args.redshift_curves is not None:
         needs("qp", "writing redshift curves needs qp: pip install qp-prob")
     if source.suffix.lower() == ".parquet":
         found = iter_spectra(source, args.columns, args.wavelength_unit, args.flux_density)
-        first = next(found, None)  # the table's columns are checked before the model is loaded
+        first = next(found, None)
         if first is None:
-            raise ValueError(f"{source} has no visits")
+            raise ValueError(f"{source} has no spectra")
+        if isinstance(first[1], str):  # the table shares its columns and units: stop before the model loads
+            raise ValueError(f"{source}: the first transient, {first[0]}, cannot be read: {first[1]}")
         objects = itertools.chain([first], found)
-    elif args.columns or args.wavelength_unit != "angstrom" or args.flux_density != "f_lambda":
-        raise ValueError("--columns, --wavelength-unit and --flux-density are for a parquet table of spectra")
     else:
-        objects = {source.stem: read_transient(source)}
-    job = None if args.job is None else checked_job(args.job)
+        objects = {source.stem: read_transient(source, args.columns, args.wavelength_unit, args.flux_density)}
+    if args.host_z_wrong is not None and host is None and not has_host(source, objects, args):
+        raise ValueError("--host-z-wrong is the chance that a host redshift is wrong; give one with --host-z")
+    if args.resume and output is not None and output.exists():  # a requeued job whose run is done
+        print(f"{output}: this run has already finished")
+        return
     if output is None and (job is not None or args.resume):
         raise ValueError("--job and --resume need a results file: give -o")
+    if output is not None and args.report:
+        raise ValueError("--report is for the reports printed without -o; a results file holds all of it")
     if args.save_transient is not None and args.only is None:
         raise ValueError("--save-transient saves a folder for each transient: name them with --only")
     if args.save_transient is not None:
@@ -85,36 +156,57 @@ def classify(args):
             raise ValueError(f"{', '.join(taken)} exist already; give --save-transient another folder")
         if len(set(folders)) < len(folders):
             raise ValueError("two of the transients named with --only would share a folder; save them separately")
-    if args.only is not None:
-        wanted = set(args.only)
-        objects = {
-            key: found
-            for key, found in (objects.items() if isinstance(objects, dict) else objects)
-            if str(key) in wanted
-        }
-        missing = wanted - {str(key) for key in objects}
+    if args.only is not None or args.omit is not None:
+        named = set(args.only or args.omit)
+        pairs = objects.items() if isinstance(objects, dict) else objects
+        if args.only is not None:
+            objects = {key: found for key, found in pairs if str(key) in named}
+            seen = set(objects)
+        else:  # streamed, as the table may be large; its ids alone are read to check the names
+            kept = ((key, found) for key, found in pairs if str(key) not in named)
+            objects = dict(kept) if isinstance(objects, dict) else kept
+            seen = iter_ids(source, args) if source.suffix.lower() == ".parquet" else {source.stem}
+        missing = named - {str(key) for key in seen}
         if missing:
             raise ValueError(f"{source} has no object {', '.join(sorted(missing))}")
-    priors = {
-        "classes": args.classes,
-        "class_prior": args.class_prior,
-        "host_redshift_outlier": args.host_redshift_outlier,
-    }
+        if args.omit is not None and not {str(key) for key in seen} - named:
+            raise ValueError("--omit leaves no transient to classify")
+    given = objects
+    if args.start is not None or args.end is not None or args.best is not None or drop is not None:
+        objects = selected(objects, args.start, args.end, args.best, drop)
+    if host is not None:
+        objects = with_host(objects, *host)
+    priors = {} if args.host_z_wrong is None else {"host_redshift_outlier": args.host_z_wrong}
     if args.zmin is not None or args.zmax is not None:
         priors["redshift_range"] = (
             -np.inf if args.zmin is None else args.zmin,
             np.inf if args.zmax is None else args.zmax,
         )
     described = {"path": str(source.resolve()), "sha256": file_sha256(source), "only": args.only}
+    described |= {
+        "start": args.start,
+        "end": args.end,
+        "best": args.best,
+        "drop_spectra": drop,
+        "omit": args.omit,
+        "host_z": None if host is None else list(host),
+        "peak_mjd": peak[0],
+        "peak_mjd_error": peak[1],
+        "accumulate": args.accumulate,
+    }
     if source.suffix.lower() == ".parquet":
         described |= {
             "columns": args.columns,
             "wavelength_unit": args.wavelength_unit,
             "flux_density": args.flux_density,
         }
+    if args.classes:
+        priors["classes"] = class_names(args.classes, package_classes(args.model))
+    if folder is not None:
+        folder.mkdir(exist_ok=True)
     from . import terminal
 
-    model = load(args.model, args.device, "full" if args.full_scan else "fast")
+    model = load(args.model, args.device)
     live = terminal.interactive()  # a line that updates in place for a person; log lines for a job's log
     if not live:
         logging.basicConfig(
@@ -123,10 +215,8 @@ def classify(args):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a scheduler's stop first writes the transients done
     name = next(iter(objects)) if isinstance(objects, dict) and len(objects) == 1 else None
     total = planned(source, args, job, output) if live else None
-    if live:  # which STRIDER and model, once, above the run
-        scan = "full scan" if args.full_scan else "fast scan"
-        about = terminal.GAP.join([f"STRIDER {__version__}", model.name, scan])
-        print(terminal.Style(sys.stderr)(about, terminal.DIM), file=sys.stderr)
+    if live:
+        print(terminal.banner(terminal.Style(sys.stderr), model.name, args.device), file=sys.stderr)
     started, began = time.monotonic(), time.time()
     display = terminal.LiveLine(args.verbose, name, args.workers, total) if live else contextlib.nullcontext()
     with display:
@@ -134,14 +224,13 @@ def classify(args):
             objects,
             output,
             plots=args.plot,
-            evidence_maps=args.evidence_maps,
+            probability_maps=args.probability_maps,
             redshift_curves=args.redshift_curves,
             workers=args.workers,
-            batch=args.batch,
-            error_scale=args.error_scale,
-            light_curve_errors=args.light_curve_errors,
             max_spectra=args.max_spectra,
-            chunk=args.save_every,
+            peak_mjd=peak[0],
+            peak_mjd_error=peak[1],
+            accumulate=args.accumulate,
             keep=output is None or args.save_transient is not None,  # with a results file, keep only the failures
             job=job,
             resume=args.resume,
@@ -150,75 +239,234 @@ def classify(args):
         )
     seconds = time.monotonic() - started
     style = terminal.Style(sys.stdout)
-    cross = style(terminal.CROSS, terminal.RED)
+    cross = style(style.glyph(terminal.CROSS, "x"), terminal.LOW)
     failed = [key for key, result in results.items() if isinstance(result, str)]
+    used = {"memory_mb": display.memory, "device": args.device} if live else {}
     if output is None:
         total, failures = len(results), len(failed)
         if live:
-            print(terminal.finished(style, total - failures, failures, seconds) + "\n")
+            print(terminal.finished(style, total - failures, failures, seconds, **used) + "\n")
         print(
             "\n\n".join(
-                f"{cross} {key}: not classified. {result}"
+                f"{cross} {key}: not classified. {result.removeprefix('ValueError: ')}"
                 if key in failed
-                else terminal.report(result, key, style, saved_figure(args.plot, key, began))
+                else terminal.report(result, key, style, saved_figure(args.plot, key, began), args.report)
                 for key, result in results.items()
             )
         )
     else:
-        total, failures = written(output)  # counted from the file, so a resumed run counts what it saved before
+        total, failures, most = written(output)  # from the file, so a resumed run counts what it saved before
         if live:  # this session's count and time, and the file's total when it holds more
             done = display.done - display.failed
-            print(terminal.finished(style, done, display.failed, seconds, output, total))
+            print(terminal.finished(style, done, display.failed, seconds, output, total, **used))
         else:
-            print(f"Classified {total - failures} of {total} objects; results in {output}")
+            line = f"Classified {total - failures} of {total} transients; results in {output}"
+            if most is not None:
+                line += f"; at most {terminal.memory(most)} of memory"
+            print(line + f" on {terminal.DEVICES.get(args.device, args.device)}")
         for key in failed:
-            print(f"{cross} {key}: {results[key]}")
+            print(f"{cross} {key}: {results[key].removeprefix('ValueError: ')}")
     if args.save_transient is not None:
         from .saved import save_transient
         from .runs import run_record
 
-        record = run_record(
-            model,
-            priors,
-            described,
-            job,
-            args.workers,
-            error_scale=args.error_scale,
-            light_curve_errors=args.light_curve_errors,
-            max_spectra=args.max_spectra,
-        )
+        record = run_record(model, priors, described, job, args.workers, max_spectra=args.max_spectra)
         for key, result in results.items():
-            save_transient(args.save_transient, key, objects[key], result, record)
-        print(f"Saved in {args.save_transient}; strider rerun {args.save_transient} classifies them again and compares")
+            found = objects[key]
+            if isinstance(found, str) and not isinstance(given[key], str):  # the choice left it no spectra: save all
+                found = given[key]
+            save_transient(args.save_transient, key, found, result, record)
+        print(f"Saved in {args.save_transient}; strider rerun {args.save_transient} classifies them again")
+    if folder is not None and output.exists():  # the run's record, beside its results, even if all failed
+        from .runs import read_record
+
+        (folder / in_folder("run", ".json", job)).write_text(json.dumps(read_record(output), indent=1) + "\n")
     if total and failures == total:
         sys.exit("strider: no object could be classified; the reasons are above")
     if args.plot is not None and output is not None:  # else each report gives its figure
         print("Figures saved in " + ("this folder" if Path(args.plot) == Path(".") else f"{Path(args.plot)}/"))
-    if args.evidence_maps is not None:
-        print(f"Evidence maps in {args.evidence_maps}")
+    if args.accumulate and output is not None and output.exists():
+        built = accumulation_file(output, folder, job)
+        write_accumulation(output, built)
+        print(f"How each result built up in {built}")
+    if args.probability_maps is not None:
+        print(f"Probability maps in {args.probability_maps}")
     if args.redshift_curves is not None and Path(args.redshift_curves).exists():
         print(f"Redshift curves in {args.redshift_curves}")
 
 
+def stopped(args):
+    """What a stopped command says: with how to carry on, for a run that can resume."""
+    output = str(getattr(args, "output", None) or "")
+    resumable = args.command == "classify" and (output.lower().endswith(".parquet") or is_folder(output))
+    return "strider: stopped" + ("; continue with --resume" if resumable else "")
+
+
+def is_folder(text):
+    """Whether -o names a folder: one that exists, a name with no file ending, or one ending in /."""
+    path = Path(text)
+    return bool(text) and (path.is_dir() or not path.suffix or text.endswith(("/", os.sep)))
+
+
+def accumulation_file(output, folder=None, job=None):
+    """Where a run's build-ups go (--accumulate): in its folder, or beside its results as ``<results>_accumulation``."""
+    if folder is not None:
+        return folder / in_folder("accumulation", output.suffix, job)
+    return output.with_name(f"{output.stem}_accumulation{output.suffix}")
+
+
+def in_folder(name, ending, job=None):
+    """A file's name in a run's folder (-o FOLDER), such as ``results.parquet`` or ``results_job_K_of_N.parquet``."""
+    return f"{name}{'' if job is None else f'_job_{job[0]}_of_{job[1]}'}{ending}"
+
+
+def selected(objects, start, end, best=None, drop=None):
+    """Each transient after `strider.select`, or the reason it has no spectra left; ValueError if no transient of a
+    dict has any (a stream is not checked ahead)."""
+
+    def one(found):
+        if isinstance(found, str):
+            return found
+        try:
+            return select(found, start, end, best, drop)
+        except ValueError as error:
+            return f"ValueError: {error}"
+
+    if not isinstance(objects, dict):
+        return ((key, one(found)) for key, found in objects)
+    chosen = {key: one(found) for key, found in objects.items()}
+    if all(isinstance(found, str) for found in chosen.values()):
+        raise ValueError(next(iter(chosen.values())).removeprefix("ValueError: "))
+    return chosen
+
+
+def spectrum_numbers(text):
+    """``N,...`` as the numbers of spectra in the input, counting from 1."""
+    try:
+        numbers = [int(part) for part in text.split(",")]
+    except ValueError:
+        numbers = []
+    if not numbers or min(numbers) < 1:
+        raise ValueError(f"--drop-spectra takes spectrum numbers from 1, such as 3 or 3,7, not {text!r}")
+    return sorted(set(numbers))
+
+
+def host_redshift(text):
+    """``Z`` or ``Z,ERR`` as a host redshift and its error, `HOST_ERROR` if left out."""
+    try:
+        values = [float(part) for part in text.split(",")]
+    except ValueError:
+        values = []
+    if (
+        len(values) not in (1, 2)
+        or not all(np.isfinite(values))
+        or values[0] < 0
+        or (len(values) == 2 and values[1] <= 0)
+    ):
+        raise ValueError(f"--host-z takes Z or Z,ERR, such as 0.45 or 0.45,0.02, not {text!r}")
+    return (values[0], values[1] if len(values) == 2 else HOST_ERROR)
+
+
+def peak_mjd(text):
+    """``MJD`` or ``MJD,DAYS`` as a peak date and its 1σ error in observer-frame days, 3 if left out."""
+    try:
+        values = [float(part) for part in text.split(",")]
+    except ValueError:
+        values = []
+    if len(values) not in (1, 2) or not all(np.isfinite(values)) or (len(values) == 2 and values[1] <= 0):
+        raise ValueError(f"--peak-date takes MJD or MJD,DAYS, such as 61942 or 61942,5, not {text!r}")
+    from .model import JD_START
+    from .spectral_fit import PEAK_PRIOR_ERROR
+
+    if values[0] >= JD_START:
+        raise ValueError(
+            f"--peak-date {values[0]:.15g} looks like a JD, not an MJD; give MJD = JD − 2400000.5, here "
+            f"{values[0] - 2400000.5:.15g}"
+        )
+
+    return values[0], values[1] if len(values) == 2 else PEAK_PRIOR_ERROR
+
+
+def with_host(objects, redshift, error):
+    """The transients, each with this host redshift and error."""
+
+    def one(found):
+        return found if isinstance(found, str) else replace(found, host_redshift=redshift, host_redshift_error=error)
+
+    if isinstance(objects, dict):
+        return {key: one(found) for key, found in objects.items()}
+    return ((key, one(found)) for key, found in objects)
+
+
+def iter_ids(source, args):
+    """The distinct object ids of a parquet table, read a batch at a time."""
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from .io import _ids
+
+    column, seen = (args.columns or {}).get("object_id", "object_id"), set()
+    for batch in pq.ParquetFile(source).iter_batches(batch_size=65536, columns=[column]):
+        seen.update(_ids(pc.unique(batch.column(0))))  # each batch's distinct ids, not every row
+    seen.discard(None)
+    return seen
+
+
+def has_host(source, objects, args):
+    """Whether the input gives a host redshift: the one transient has one, or the table has the column."""
+    if isinstance(objects, dict) and source.suffix.lower() != ".parquet":
+        return any(found.host_redshift is not None for found in objects.values() if not isinstance(found, str))
+    import pyarrow.parquet as pq
+
+    return (args.columns or {}).get("host_redshift", "host_redshift") in pq.read_schema(source).names
+
+
+def package_classes(name):
+    """The classes of a model package, read from its package.json alone, so before the model loads."""
+    import tarfile
+
+    try:
+        path = Path(name) if name is not None and Path(name).exists() else registry.fetch(name)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise OSError(downloading(error)) from None
+    if path.is_dir():
+        return json.loads((path / "package.json").read_text())["classes"]
+    with tarfile.open(path) as package:
+        member = next((item for item in package if item.name.endswith("/package.json")), None)
+        if member is None:
+            raise ValueError(f"{path} is not a model package: it has no package.json")
+        return json.load(package.extractfile(member))["classes"]
+
+
+def class_names(given, classes):
+    """The classes named as people type them, such as ``Ia``, ``SN Ia`` or ``ic-bl``, as the model names them."""
+    known = {name.lower().replace(" ", ""): name for name in classes}
+    found = []
+    for name in given:
+        key = name.strip().lower().replace(" ", "")
+        match = known.get(key) or (known.get(key[2:]) if key.startswith("sn") else None)
+        if match is None:
+            raise ValueError(f"unknown class {name!r}; the classes are {', '.join(classes)}")
+        found.append(match)
+    return list(dict.fromkeys(found))
+
+
 def planned(source, args, job, output):
-    """How many transients a run will classify, counted from the table's ids alone, a batch at a time, so it is quick
-    and small for any size; None if they cannot be counted."""
+    """How many transients a run will classify, counted from the table's ids alone; None if they cannot be counted."""
     if source.suffix.lower() != ".parquet":
         return len(args.only) if args.only else 1
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     from .io import _ids
     from .runs import in_job
 
     try:
-        column = (args.columns or {}).get("object_id", "object_id")
-        keys = set()
-        for batch in pq.ParquetFile(source).iter_batches(batch_size=65536, columns=[column]):
-            keys.update(_ids(pc.unique(batch.column(0))))  # each batch's distinct ids, not every row
-        keys.discard(None)
+        keys = iter_ids(source, args)
         if args.only is not None:
             keys &= set(args.only)
+        keys -= set(args.omit or ())
         if job is not None:
             keys = {key for key in keys if in_job(key, job)}
         parts = Path(f"{output}.parts")
@@ -230,8 +478,7 @@ def planned(source, args, job, output):
 
 
 def saved_figure(folder, key, began):
-    """The file of a transient's figure if this run saved it (a figure that fails to save leaves a warning), else
-    None."""
+    """The file of a transient's figure if this run saved it, else None."""
     from .model import figure_name
 
     path = None if folder is None else Path(folder) / figure_name(key)
@@ -239,19 +486,27 @@ def saved_figure(folder, key, began):
 
 
 def written(path):
-    """How many objects a results file holds, and how many of them failed."""
+    """How many transients a results file holds, how many failed, and the most memory one used (MB, or None)."""
     if path.suffix.lower() == ".json":
-        statuses = [found["status"] for found in json.loads(path.read_text()).values()]
-    elif path.suffix.lower() == ".csv":
-        import pyarrow.csv
-
-        include = pyarrow.csv.ConvertOptions(include_columns=["status"])
-        statuses = pyarrow.csv.read_csv(path, convert_options=include).column("status").to_pylist()
+        found = list(json.loads(path.read_text()).values())
+        statuses = [one["status"] for one in found]
+        memory = [one.get("peak_memory_mb") for one in found]
     else:
-        import pyarrow.parquet as pq
+        if path.suffix.lower() == ".csv":
+            import pyarrow.csv
 
-        statuses = pq.read_table(path, columns=["status"]).column("status").to_pylist()
-    return len(statuses), statuses.count("failed")
+            names = pyarrow.csv.open_csv(path).schema.names
+            wanted = [name for name in ("status", "peak_memory_mb") if name in names]
+            table = pyarrow.csv.read_csv(path, convert_options=pyarrow.csv.ConvertOptions(include_columns=wanted))
+        else:
+            import pyarrow.parquet as pq
+
+            names = pq.read_schema(path).names
+            table = pq.read_table(path, columns=[name for name in ("status", "peak_memory_mb") if name in names])
+        statuses = table.column("status").to_pylist()
+        memory = table.column("peak_memory_mb").to_pylist() if "peak_memory_mb" in table.column_names else []
+    memory = [value for value in memory if value is not None]
+    return len(statuses), statuses.count("failed"), max(memory) if memory else None
 
 
 def file_sha256(path):
@@ -274,14 +529,6 @@ def needs(module, message):
         raise ImportError(message) from None
 
 
-def class_prior(text):
-    """``Ia=0.6,IIP=0.4`` as a mapping of class to value."""
-    try:
-        return {name.strip(): float(value) for name, value in (pair.split("=") for pair in text.split(","))}
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is not a list of CLASS=VALUE, such as Ia=0.6,IIP=0.4") from None
-
-
 def column_names(text):
     """``object_id=SNID,error=flux_error`` as a mapping of STRIDER's names to the file's."""
     try:
@@ -292,14 +539,26 @@ def column_names(text):
         ) from None
 
 
-def error_scale(text):
-    """``auto`` or a number."""
-    if text == "auto":
-        return text
-    try:
-        return float(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError('error scale must be "auto" or a number') from None
+def device(text):
+    """``cpu``, ``cuda`` or ``mps``; CUDA_VISIBLE_DEVICES chooses the GPU."""
+    if text not in ("cpu", "cuda", "mps"):
+        choose = "; to choose a GPU, set CUDA_VISIBLE_DEVICES" if text.startswith("cuda:") else ""
+        raise argparse.ArgumentTypeError(f"the device is cpu, cuda or mps, not {text!r}{choose}")
+    return text
+
+
+def available(device):
+    """Refuse a GPU this machine lacks before the model loads."""
+    if device == "cuda":
+        import torch
+
+        if not torch.cuda.is_available():
+            raise ValueError("--device cuda needs a CUDA GPU, and PyTorch finds none here; use --device cpu")
+    if device == "mps":
+        import torch
+
+        if not torch.backends.mps.is_available():
+            raise ValueError("--device mps needs a Mac's GPU, and PyTorch finds none here; use --device cpu")
 
 
 PACKAGES = ("numpy", "torch", "scipy", "pyarrow", "pooch", "matplotlib", "cmasher", "astropy", "h5py", "qp-prob")
@@ -333,17 +592,21 @@ def described_install():
         "packages": {name: installed(name) for name in PACKAGES},
         "model_cache": str(registry.model_dir()),
         "models": {
-            name: {"default": name == registry.DEFAULT_MODEL, "cached": registry.model_path(name).exists()}
+            name: {"default": name == registry.DEFAULT_MODEL, "cached": registry.cached(name)}
             for name in registry.MODELS
         },
     }
 
 
 def described_run(path):
-    """The record of the run that wrote a results file, or of a run under way or stopped, from its parts folder,
-    with how many objects it has saved."""
+    """The record of the run that wrote a results file, or of one under way or stopped, with the transients it saved."""
     from .runs import read_record
 
+    if path.is_dir() and not (path / "_record.json").exists():  # the folder of a run (-o FOLDER)
+        found = sorted(path.glob("results*.parquet")) or sorted(path.glob("results*.parquet.parts"))
+        if not found:
+            raise ValueError(f"{path} holds no run: no results.parquet, and no results.parquet.parts of one under way")
+        path = found[0]
     if path.is_dir():
         import pyarrow.parquet as pq
 
@@ -351,6 +614,8 @@ def described_run(path):
         return record | {
             "saved": pq.read_table(path, columns=["object_id"]).num_rows if any(path.glob("part-*")) else 0
         }
+    if path.suffix.lower() != ".parquet":
+        raise ValueError(f"{path} keeps no record of its run; strider info reads a .parquet run, or the folder of one")
     return read_record(path)
 
 
@@ -372,28 +637,45 @@ def plain(found):
         )
     settings = found["settings"]
     lines = [
-        f"{found['status'].capitalize()} run of {settings['model']} ({settings['fingerprint'][:12]}, "
-        f"{settings['scan']} scan) by STRIDER {settings['strider_version']}, started {found['started']}"
+        f"{found['status'].capitalize()} run of {settings['model']} ({settings['fingerprint'][:12]}) by STRIDER "
+        f"{settings['strider_version']}, started {found['started']}"
         + (f", finished {found['finished']}" if found.get("finished") else ""),
         f"Input: {found['input']['path'] or 'given in Python'}"
         + (f" (sha256 {found['input']['sha256'][:12]})" if found["input"]["sha256"] else "")
         + (f", job {found['job'][0]}/{found['job'][1]}" if found.get("job") else ""),
     ]
     if "saved" in found:
-        lines.append(f"Saved so far: {found['saved']} objects")
+        lines.append(f"Saved so far: {found['saved']} transients")
     if found.get("summary"):
-        done, seconds = found["summary"], found["summary"]["seconds_per_object"]
-        statuses = ", ".join(f"{name} {count}" for name, count in done["status"].items())
-        lines.append(f"Objects: {done['objects']} ({statuses})")
-        if seconds["median"] is not None:
-            lines.append(
-                f"Seconds per object: median {seconds['median']:.0f}, 90% {seconds['p90']:.0f}, longest "
-                f"{seconds['max']:.0f}; {done['cpu_seconds'] / 3600:.1f} CPU hours; most memory a process "
-                f"used {done['largest_memory_mb']:.0f} MB"
-            )
-        if done["warning_codes"]:
-            lines.append("Warnings: " + ", ".join(f"{code} {n}" for code, n in done["warning_codes"].items()))
+        lines += summary_lines(found["summary"])
     return "\n".join(lines)
+
+
+def summary_lines(done):
+    """A run's summary (`strider.runs.summary`) as lines of text."""
+    from .terminal import duration, memory
+
+    seconds, per_spectrum = done["seconds_per_object"], done.get("seconds_per_spectrum", {}).get("median")
+    statuses = ", ".join(f"{name} {count}" for name, count in done["status"].items())
+    lines = [f"Transients: {done['objects']} ({statuses})"]
+    if seconds["median"] is not None:
+        hours = done["cpu_seconds"] / 3600
+        times = [
+            f"{duration(seconds['median'])} per transient (median), 90% under {duration(seconds['p90'])}, longest "
+            f"{duration(seconds['max'])}",
+            *([] if per_spectrum is None else [f"{duration(per_spectrum)} per spectrum (median)"]),
+            ("under 0.01" if hours < 0.01 else f"{hours:.2g}" if hours < 10 else f"{hours:.0f}") + " CPU hours in all",
+        ]
+        lines.append("Time: " + "; ".join(times))
+    if done["largest_memory_mb"] is not None:
+        gpu = done.get("largest_gpu_memory_mb")
+        lines.append(
+            f"Memory: at most {memory(done['largest_memory_mb'])} in one process"
+            + ("" if gpu is None else f" (GPU: {memory(gpu)})")
+        )
+    if done["warning_codes"]:
+        lines.append("Warnings: " + ", ".join(f"{code} {n}" for code, n in done["warning_codes"].items()))
+    return lines
 
 
 def rerun(args):
@@ -406,12 +688,9 @@ def rerun(args):
         )
     if not folders:
         raise ValueError(f"no saved transient in {', '.join(args.folders)}; its folder holds record.json")
-    models, changed = {}, 0
+    model, changed = None if args.model is None else load(args.model), 0
     for folder in folders:
-        scan = json.loads((folder / "record.json").read_text())["settings"]["scan"]
-        if args.model is not None and scan not in models:
-            models[scan] = load(args.model, scan=scan)
-        differences, machine = again(folder, models.get(scan))
+        differences, machine = again(folder, model)
         changed += bool(differences)
         name = json.loads((folder / "result.json").read_text())["object_id"]
         print(f"{name}: {'differs' if differences else 'the same'}")
@@ -424,22 +703,41 @@ def rerun(args):
 def merge(args):
     from .runs import merge as join
 
-    record = join(args.inputs, args.output, partial=args.partial)
-    print(f"Joined {len(args.inputs)} files into {args.output} ({record['status']})")
+    inputs, output = [Path(path) for path in args.inputs], args.output
+    if len(inputs) == 1 and inputs[0].is_dir():  # a run's folder: its jobs' results
+        folder, inputs = inputs[0], sorted(inputs[0].glob("results_job_*_of_*.parquet"))
+        if not inputs:
+            raise ValueError(f"{folder} holds no jobs' results (results_job_K_of_N.parquet)")
+        output = output or folder / "results.parquet"
+    if output is None:
+        raise ValueError("give -o, the .parquet file to write")
+    record = join(inputs, output, partial=args.partial)
+    folder = Path(args.inputs[0]) if len(args.inputs) == 1 and Path(args.inputs[0]).is_dir() else None
+    if folder is not None:
+        (folder / "run.json").write_text(json.dumps(record, indent=1) + "\n")
+    print(f"Joined {len(inputs)} file{'s' if len(inputs) != 1 else ''} into {output} ({record['status']})")
+    if record["settings"].get("accumulate"):  # the build-ups travel in the results: one file of them for the run
+        built = accumulation_file(Path(output), folder)
+        write_accumulation(output, built)
+        print(f"How each result built up in {built}")
 
 
 def models(args):
     if args.card is not None:
         from .package import read_card
 
-        print(read_card(args.card if Path(args.card).exists() else registry.fetch(args.card)))
+        try:
+            path = args.card if Path(args.card).exists() else registry.fetch(args.card)
+        except FileNotFoundError:
+            raise
+        except OSError as error:
+            raise OSError(downloading(error)) from None
+        print(read_card(path))
         return
     print(f"Model cache: {registry.model_dir()}")
-    if not registry.MODELS:
-        print(f"No models released yet. The bundled test model, {registry.TEST_MODEL}, gives placeholder results.")
     for name in registry.MODELS:
         default = " (default)" if name == registry.DEFAULT_MODEL else ""
-        status = "cached" if registry.model_path(name).exists() else "not downloaded"
+        status = "cached" if registry.cached(name) else "not downloaded"
         print(f"{name}{default}  {status}")
 
 
@@ -449,28 +747,23 @@ def example_results(results):
         key: {
             "class_probabilities": list(result.class_probabilities.values()),
             "equal_prior_probabilities": list(result.equal_prior_probabilities.values()),
-            "redshift": [result.redshift, *result.redshift_68, *result.redshift_95],
+            "redshift": [result.redshift, result.redshift_err_high, result.redshift_err_low],
             "redshift_peaks": [value for peak in result.redshift_peaks for value in peak],
             "class_redshifts": [None if np.isnan(z) else z for z in result.class_redshifts.values()],
-            "signal_to_noise": result.signal_to_noise,
-            "source_probability": result.source_probability,
-            "flags": result.flags,
-            "dropped_visits": sorted(result.dropped_visits),
+            "snr_per_100A": result.snr_per_100A,
+            "peak_mjd": None
+            if result.peak_mjd is None
+            else [result.peak_mjd, result.peak_mjd_err_high, result.peak_mjd_err_low],
+            "flags": {name: bool(value) for name, value in result.flags.items()},
+            "spectra_dropped": sorted(result.spectra_dropped),
         }
         for key, result in results.items()
     }
 
 
 def check_example(model):
-    """Classify the bundled example with ``model`` and compare it with the results stored for this model.
-
-    Returns
-    -------
-    problems : list of str or None
-        The differences found, empty if the results match; None if no results are stored for this model.
-    seconds : float
-        Seconds per object.
-    """
+    """Classify the bundled example and compare it with the results stored for ``model``. Returns the differences
+    (None if none are stored) and the seconds per object."""
     objects = read_spectra(EXAMPLE)
     model.classify_many(dict(list(objects.items())[:1]))  # a warm-up, so that the timing is of the steady state
     start = time.perf_counter()
@@ -479,22 +772,26 @@ def check_example(model):
     entry = json.loads(EXPECTED.read_text()).get(model.fingerprint)
     if entry is None:
         return None, seconds
-    if not {"fast", "full"} & set(entry):  # stored by STRIDER 0.1, which had only the full scan
-        entry = {"full": {key: value for key, value in entry.items() if key != "model"}}
-    stored = entry.get(model.scan)
-    if stored is None:
-        return [f"no stored results for the {model.scan} scan of this model"], seconds
+    stored = {key: value for key, value in entry.items() if key != "model"}
     problems = [f"{key}: {result}" for key, result in results.items() if isinstance(result, str)]
     found = example_results({key: result for key, result in results.items() if not isinstance(result, str)})
     for key, values in found.items():
+        kept = stored.get(key)
+        if not isinstance(kept, dict):
+            problems.append(f"{key}: no stored results")
+            continue
         for name, value in values.items():
-            expected = stored[key][name]
-            if name in ("flags", "dropped_visits"):
+            if name not in kept:
+                problems.append(f"{key}: no stored {name}")
+                continue
+            expected = kept[name]
+            if name in ("flags", "spectra_dropped"):
                 same = value == expected
             else:
                 value, expected = np.asarray(value, dtype=float), np.asarray(expected, dtype=float)
+                within = PEAK_TOLERANCE if name == "peak_mjd" else TOLERANCE
                 same = value.shape == expected.shape and np.allclose(
-                    value, expected, rtol=0.0, atol=TOLERANCE, equal_nan=True
+                    value, expected, rtol=0.0, atol=within, equal_nan=True
                 )
             if not same:
                 problems.append(f"{key}: {name} {value}, stored {expected}")
@@ -504,246 +801,281 @@ def check_example(model):
 def check(args):
     import torch
 
+    from . import terminal
+
     print(
         f"strider {__version__}, Python {platform.python_version()}, NumPy {np.__version__}, PyTorch "
         f"{torch.__version__}, {torch.get_num_threads()} threads, {platform.platform()}"
     )
-    model = load(args.model, scan="full" if args.full_scan else "fast")
+    available(args.device)
+    model = load(args.model, args.device)
     problems, seconds = check_example(model)
-    print(
-        f"{model.name} ({model.fingerprint[:12]}, {model.scan} scan): {seconds:.2f} s per object on the bundled example"
-    )
+    where = terminal.DEVICES[args.device]
+    print(f"{model.name} ({model.fingerprint[:12]}) on {where}: {seconds:.2f} s per object on the bundled example")
     if problems is None:
-        print("This model has no stored results for the example, so only the timing is checked.")
+        print("No expected results are stored for this model, so only the timing is checked.")
         return
     for problem in problems:
         print(problem)
-    print(f"The example {'does not match' if problems else 'matches'} its stored results.")
+    print(f"The example {'does not match' if problems else 'matches'} the expected results.")
     if problems:
         sys.exit(1)
 
 
-def load(name, device="cpu", scan="fast"):
+def load(name, device="cpu"):
     from .model import load_model
 
-    if name is None and not registry.MODELS:
-        raise ValueError(
-            f"no model is released yet; give --model {registry.TEST_MODEL} for the bundled test model, "
-            "whose results are placeholders, or --model path/to/package.tar.gz"
-        )
-    return load_model(name, device, scan=scan)
+    try:
+        return load_model(name, device)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise OSError(downloading(error)) from None
+
+
+def downloading(error):
+    """What to check when a model could not be fetched or stored."""
+    return (
+        f"{error}. Check the network connection, and that {registry.model_dir()} is writable (or set "
+        "STRIDER_MODEL_DIR to a folder that is)"
+    )
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="strider", description="Identify transients from their Roman prism spectra.")
+    parser = argparse.ArgumentParser(prog="strider", description="Classify transients from their Roman prism spectra.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     model_help = (
-        f"a released model's name, {registry.TEST_MODEL} for the bundled test model, or the path to a model "
-        "package; if left out, the default model"
+        f"a released model's name (default {registry.DEFAULT_MODEL}), {registry.TEST_MODEL} for the bundled test "
+        "model, or a model package's path"
     )
 
     sub = commands.add_parser(
         "classify",
         help="classify one transient, or many",
-        description="Classify the transients in a file. Print each one's result, or write the results with -o.",
+        description="Classify the transients in a file. Print each one's summary, or write the results with -o.",
     )
-    sub.add_argument(
+    given = sub.add_argument_group("input")
+    given.add_argument(
         "input",
-        help="a CSV or ECSV file of one transient, one row per pixel; or a parquet table of many, one row per visit",
+        help="a CSV or ECSV file of one transient (one row per pixel), or a parquet table of many (one row per "
+        "spectrum)",
     )
-    sub.add_argument("-o", "--output", help="the file of results to write: .parquet, .csv or .json")
-    sub.add_argument(
+    given.add_argument(
         "--columns",
         type=column_names,
         metavar="NAME=COLUMN,...",
-        help="the table's own names for STRIDER's columns, such as object_id=SNID,error=flux_error",
+        help="the file's names for STRIDER's columns, such as object_id=SNID,error=flux_error",
     )
-    sub.add_argument(
-        "--wavelength-unit", default="angstrom", choices=list(WAVELENGTH_UNITS), help="the table's wavelength unit"
+    given.add_argument(
+        "--wavelength-unit", default="angstrom", choices=list(WAVELENGTH_UNITS), help="the wavelength unit"
     )
-    sub.add_argument(
+    given.add_argument(
         "--flux-density",
         default="f_lambda",
         choices=list(FLUX_DENSITIES),
-        help="flux per unit wavelength (f_lambda, the default) or per unit frequency (f_nu), in any units",
+        help="flux per unit wavelength (f_lambda, the default) or frequency (f_nu), in any units",
     )
-    sub.add_argument("--model", help=model_help)
-    sub.add_argument(
-        "--classes",
-        type=lambda text: [name.strip() for name in text.split(",")],
+    known = sub.add_argument_group("what you already know")
+    known.add_argument(
+        "--class",
+        dest="classes",
+        action="extend",
+        type=lambda text: [name for name in (part.strip() for part in text.split(",")) if name],
         metavar="CLASS,...",
-        help="the only classes allowed, such as Ia,Iax,91bg",
+        help="allow only these classes, such as Ia or Ia,91bg,Iax; give one class for its redshift, peak date and "
+        "other outputs",
     )
-    sub.add_argument(
-        "--class-prior",
-        type=class_prior,
-        metavar="CLASS=VALUE,...",
-        help="how common each class allowed is, in place of the survey prior, such as Ia=0.6,IIP=0.4 "
-        "with --classes Ia,IIP",
+    known.add_argument("--zmin", type=float, help="the lowest redshift allowed")
+    known.add_argument("--zmax", type=float, help="the highest redshift allowed")
+    known.add_argument(
+        "--host-z",
+        metavar="Z[,ERR]",
+        help="the host galaxy's redshift and its error (0.001 if left out); for a table, it applies to every transient",
     )
-    sub.add_argument(
-        "--host-redshift-outlier",
+    known.add_argument(
+        "--host-z-wrong",
         type=float,
-        metavar="SHARE",
-        help="the chance that the host redshift is wrong (default 0.05; about 0.03 for a spectroscopic redshift)",
+        metavar="P",
+        help="the probability that the host redshift is wrong (default 0.05; about 0.03 for a spectroscopic redshift)",
     )
-    sub.add_argument("--zmin", type=float, help="the lowest redshift allowed")
-    sub.add_argument("--zmax", type=float, help="the highest redshift allowed")
-    sub.add_argument(
-        "--error-scale",
-        type=error_scale,
-        default=1.0,
-        metavar="FACTOR",
-        help="multiply every error by FACTOR, or by a factor measured from the spectra with 'auto' (default 1)",
+    known.add_argument(
+        "--peak-date",
+        dest="peak_mjd",
+        metavar="MJD[,DAYS]",
+        help="a known peak date and its error in observer-frame days (3 if left out); for SN Ia, the B-band maximum "
+        "(SALT3 t0), not the peak in a Roman band. For a table, it applies to every transient",
     )
-    sub.add_argument(
-        "--light-curve-errors",
-        default="check",
-        choices=("check", "correct"),
-        help="check (the default) whether the light curve's errors are too small for its scatter, or also correct "
-        "them; correct cannot go with --error-scale",
+    chosen = sub.add_argument_group("which spectra and transients")
+    chosen.add_argument("--max-spectra", type=int, metavar="N", help="use only the first N usable spectra by date")
+    chosen.add_argument(
+        "--drop-spectra",
+        metavar="N,...",
+        help="leave out these spectra, numbered from 1 as in the report",
     )
-    sub.add_argument(
+    chosen.add_argument("--start", type=float, metavar="MJD", help="use only spectra taken from this date on")
+    chosen.add_argument("--end", type=float, metavar="MJD", help="use only spectra taken up to this date")
+    chosen.add_argument(
+        "--best",
+        nargs="?",
+        const=1,
+        type=int,
+        metavar="N",
+        help="use only the N spectra with the highest S/N (1 if N is left out), chosen after --drop-spectra, "
+        "--start and --end",
+    )
+    names = lambda text: [name.strip() for name in text.split(",")]  # noqa: E731
+    chosen.add_argument("--only", type=names, metavar="ID,...", help="classify only these transients")
+    chosen.add_argument("--omit", type=names, metavar="ID,...", help="classify all but these transients")
+    get = sub.add_argument_group("what you get")
+    get.add_argument(
+        "-o",
+        "--output",
+        help="a folder for all the run's outputs, or one results file (.parquet, .csv or .json)",
+    )
+    get.add_argument(
+        "--report",
+        action="store_true",
+        help="print the full reports: the summary, the derived outputs and each spectrum's phase",
+    )
+    get.add_argument(
         "--plot",
         nargs="?",
         const=".",
         metavar="FOLDER",
-        help="save each transient's figure as <name>.png, in FOLDER or here",
+        help="save each figure as <name>.png: in FOLDER, else in the -o folder, else in the current folder",
     )
-    sub.add_argument(
-        "--evidence-maps",
+    get.add_argument(
+        "--accumulate",
+        action="store_true",
+        help="also classify with the first 1, 2, ... spectra, to show how the result built up; shown in each "
+        "summary and figure and, with -o, written to a file. Takes about N times as long for N spectra",
+    )
+    get.add_argument(
+        "--probability-maps",
+        nargs="?",
+        const="",
         metavar="FILE",
-        help="write every class at every redshift, before any prior, to an HDF5 file; needs h5py",
+        help="write each transient's scores for every class and redshift (before priors) and its redshift "
+        "posterior to an HDF5 file, in the -o folder if no FILE; needs h5py",
     )
-    sub.add_argument(
+    get.add_argument(
         "--redshift-curves",
+        nargs="?",
+        const="",
         metavar="FILE",
-        help="write the redshift posteriors in qp's format, as LSST and DESC redshift tools read them; needs qp",
+        help="write the redshift posteriors in qp format, for LSST and DESC tools, in the -o folder if no FILE; "
+        "needs qp",
     )
-    sub.add_argument(
+    get.add_argument(
+        "--save-transient",
+        metavar="FOLDER",
+        help="with --only: save each transient's input, settings and result in its own folder, for strider rerun",
+    )
+    run = sub.add_argument_group("running")
+    run.add_argument("--model", help=model_help)
+    run.add_argument(
+        "--device",
+        type=device,
+        default="cpu",
+        metavar="DEVICE",
+        help="cpu (the default), cuda for an NVIDIA GPU, or mps for a Mac's GPU",
+    )
+    run.add_argument(
         "--workers",
         type=int,
         default=1,
         metavar="N",
-        help="classify N transients at once, each on one CPU core; the fastest way through many on a CPU",
+        help="classify N transients at once, each on one CPU core; with GPUs, use one run per GPU instead",
     )
-    sub.add_argument(
-        "--device", default="cpu", choices=("cpu", "cuda"), help="run on the CPU (the default) or a GPU (cuda)"
-    )
-    sub.add_argument(
-        "--full-scan",
-        action="store_true",
-        help="start the brightness comparison's peak-date search 4 times finer, as STRIDER 0.1 did; slower",
-    )
-    sub.add_argument(
-        "--batch",
-        type=int,
-        metavar="N",
-        help="score N transients together; the fastest way through many on a GPU (default 8 there, 1 on a CPU)",
-    )
-    sub.add_argument(
+    run.add_argument(
         "--job",
         metavar="K/N",
-        help="be job K of N (K from 0 to N - 1), so N jobs share one input; join their results with strider merge",
+        help="run as job K of N (K from 0 to N - 1) so that N jobs share one input; strider merge joins them",
     )
-    sub.add_argument(
-        "--max-spectra",
-        type=int,
-        metavar="N",
-        help="use only the first N usable spectra of each transient, in time order, to bound the time a transient "
-        "with many takes; by default all",
-    )
-    sub.add_argument(
-        "--save-every",
-        type=int,
-        default=100,
-        metavar="N",
-        help="save the results every N transients (default 100); with --workers, also at least every 5 minutes",
-    )
-    sub.add_argument(
-        "--verbose", action="store_true", help="say on stderr how each transient went, with its time and memory"
-    )
-    sub.add_argument(
-        "--only",
-        type=lambda text: [name.strip() for name in text.split(",")],
-        metavar="ID,...",
-        help="classify only these transients",
-    )
-    sub.add_argument(
-        "--save-transient",
-        metavar="FOLDER",
-        help="with --only: save each transient's input, settings and result in a folder of its own, which strider "
-        "rerun classifies again",
-    )
-    sub.add_argument(
+    run.add_argument(
         "--resume",
         action="store_true",
-        help="carry on a .parquet run that stopped, from the results it saved in <output>.parts; with none, start one",
+        help="continue a stopped .parquet run, or start it if nothing was saved",
     )
+    run.add_argument("--verbose", action="store_true", help="log each transient's outcome, time and memory on stderr")
     sub.set_defaults(func=classify)
 
     sub = commands.add_parser(
         "merge",
         help="join the results of a run's jobs",
-        description="Join the .parquet results of a run's jobs (strider classify --job) into one file. They must "
-        "come from one input file, model and settings, and hold each job once.",
+        description="Join the .parquet results of a run's jobs (strider classify --job) into one file. The jobs "
+        "must share one input, model and settings, each given once. Given a run's folder, it writes results.parquet "
+        "there.",
     )
-    sub.add_argument("inputs", nargs="+", help="the jobs' results files")
-    sub.add_argument("-o", "--output", required=True, help="the .parquet file to write")
+    sub.add_argument("inputs", nargs="+", help="the jobs' results files, or the folder of a run (-o FOLDER)")
+    sub.add_argument("-o", "--output", help="the .parquet file to write; for a folder, results.parquet in it")
     sub.add_argument("--partial", action="store_true", help="join them even if some jobs are missing")
     sub.set_defaults(func=merge)
 
     sub = commands.add_parser(
         "rerun",
         help="classify saved transients again and compare",
-        description="Classify saved transients (strider classify --only ... --save-transient) again, with their "
-        "run's model and settings, and say for each whether its result is the same.",
+        description="Classify transients saved with --save-transient again, with the same model and settings, and "
+        "say whether each result is the same.",
     )
     sub.add_argument("folders", nargs="+", help="the saved transients' folders, or folders of them")
-    sub.add_argument("--model", help=model_help)
+    sub.add_argument(
+        "--model",
+        help=f"a released model's name, {registry.TEST_MODEL}, or a model package's path; by default the saved "
+        "run's model",
+    )
     sub.set_defaults(func=rerun)
 
     sub = commands.add_parser(
         "info",
         help="describe this install, or the run that wrote a results file",
-        description="Describe this install: STRIDER's version, its packages, the machine and the models. Or, given a "
-        "results file, or a stopped run's .parts folder, describe that run: its model, settings, input, times and "
-        "what it holds.",
+        description="Describe this install: the versions, the machine and the models. Given a results file or a "
+        "run's folder, describe that run: its model, settings, input and times.",
     )
-    sub.add_argument("results", nargs="?", help="a .parquet results file, or the .parts folder of a run")
+    sub.add_argument(
+        "results", nargs="?", help="a .parquet results file, a run's folder, or the .parts folder of an unfinished run"
+    )
     sub.add_argument("--json", action="store_true", help="print it as JSON")
     sub.set_defaults(func=info)
 
     sub = commands.add_parser("models", help="list the released models", description="List the released models.")
-    sub.add_argument("--card", metavar="MODEL", help="print the card of a model, given by name or package path")
+    sub.add_argument("--card", metavar="MODEL", help="print a model's card, given its name or package path")
     sub.set_defaults(func=models)
 
     sub = commands.add_parser(
         "check",
-        aliases=["check-model"],
         help="check the install and a model on the bundled example",
-        description="Check the install and a model. This prints the versions, times the bundled example, and "
-        "compares its results with the stored ones.",
+        description="Check the install and a model: print the versions, time the bundled example and compare its "
+        "results with the expected ones.",
     )
     sub.add_argument("--model", help=model_help)
-    sub.add_argument("--full-scan", action="store_true", help="check the full peak-date scan instead of the fast one")
+    sub.add_argument(
+        "--device", type=device, default="cpu", metavar="DEVICE", help="cpu (the default), cuda or mps, as for classify"
+    )
     sub.set_defaults(func=check)
 
+    for option in sys.argv[1:] if argv is None else argv:
+        name = option.split("=", 1)[0]
+        if name in REMOVED:
+            parser.error(f"{name} was removed: {REMOVED[name]}")
     args = parser.parse_args(argv)
     try:
         args.func(args)
     except KeyboardInterrupt:
-        resumable = args.command == "classify" and str(args.output or "").lower().endswith(".parquet")
-        print("strider: stopped" + ("; carry on with --resume" if resumable else ""), file=sys.stderr)
+        print(stopped(args), file=sys.stderr)
         sys.exit(130)
-    except (FileNotFoundError, ImportError, ValueError) as error:
-        sys.exit(f"strider: {error}")
-    except OSError as error:
+    except SystemExit as stop:
+        if stop.code == 143:  # SIGTERM, as a scheduler stops a job: the transients done were written first
+            print(stopped(args), file=sys.stderr)
+        raise
+    except BrokenProcessPool:
         sys.exit(
-            f"strider: {error}. If a model was being downloaded, check the network connection. Also check that "
-            f"{registry.model_dir()} is writable, or set STRIDER_MODEL_DIR to a directory that is"
+            "strider: a worker process stopped, most likely out of memory (about 4-5 GB each, up to 9 GB for over "
+            "100 spectra); use fewer --workers, then --resume"
         )
+    except (ImportError, ValueError, OSError) as error:
+        sys.exit(f"strider: {error}")
 
 
 if __name__ == "__main__":

@@ -1,154 +1,179 @@
-"""Reading a STRIDER model package, a directory or its ``.tar.gz``, and checking it.
+"""Reading a STRIDER model package, a directory or its ``.tar.gz``, and checking it; `strider.Model` is built from the
+checked `Package`. docs/models.rst describes the models.
 
-A package is refused unless every check passes: each file is present and matches its checksum in ``SHA256SUMS``;
-the format is known; the fingerprint matches the declared config, both weight files, the brightness tables, the
-preprocessing and the priors; every declared key is one this STRIDER implements, at a value it implements; the fusion
-weights are positive, and the match-strength levels too, high above medium; the preprocessing, grids and classes
-agree with the config; the spectral model in ``weights.pt`` equals ``spectral_model.pt``'s; the masks of the reference
-spectra agree with the training coverage; the brightness tables are for this model's classes and bands; and a fitted
-calibration names this model.
+A package is refused unless every check passes: each file matches its checksum in ``SHA256SUMS``, the format is one
+this STRIDER reads, the fingerprint matches the files, every declared setting is one this STRIDER implements, with
+the value it fixes (`implemented`), and every file is for the model's classes, wavelength bins and redshifts.
+`REQUIRED`, `OPTIONAL` and `ARRAYS` list the files of a package.
 """
 
 import hashlib
 import io
 import json
 import numbers
+import re
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from .bands import EDGES
+from . import preprocess
 from .posterior import redshift_grid
 
-__all__ = ["Package", "read_package", "read_card", "fingerprint", "phase_bin_weights", "FORMAT", "FORMAT_VERSION"]
+__all__ = [
+    "Package",
+    "read_package",
+    "read_card",
+    "fingerprint",
+    "implemented",
+    "training_starts",
+    "FORMAT",
+    "FORMAT_VERSION",
+    "FORMAT_VERSIONS",
+    "INPUT_SETTINGS",
+]
 
-FORMAT, FORMAT_VERSION = "strider-model-package", 1
+# FORMAT_VERSION is the newest; this STRIDER reads every version in FORMAT_VERSIONS
+FORMAT, FORMAT_VERSION, FORMAT_VERSIONS = "strider-model-package", 4, (4,)
 REQUIRED = (
     "package.json",
     "model_config.json",
-    "weights.pt",
-    "spectral_model.pt",
-    "brightness.npz",
-    "redshift_grid.npy",
-    "wavelength_grid.npy",
-    "preprocessing.json",
-    "calibration.json",
     "priors.json",
+    "redshift_grid.npy",
+    "fit_templates.npz",
+    "light_curves.npz",
+    "fit_errors.npz",
+    "error_profile.npy",
+    "comparison.pt",
+    "comparison_templates.npz",
+    "time_series_priors.npy",
+    "time_series_error_profile.npy",
+    "salt_templates.npz",
+    "salt_colour_law.npz",
+    "template_names.json",
     "MODEL_CARD.md",
     "SHA256SUMS",
 )
-# with model_config.json, the fingerprint covers the network, the brightness term, how inputs are made and the priors
-FINGERPRINT_FILES = ("weights.pt", "spectral_model.pt", "brightness.npz", "preprocessing.json", "priors.json")
-# brightness.npz's float64 tables, stored beside its classes, band edges and noise profile
-BRIGHTNESS_TABLES = ("z_nodes", "mean", "psi2", "loadings", "window", "tau", "discrepancy")
-SPECTRAL_MODEL_PREFIX = "roman_reference.spectral_model."
+OPTIONAL = ("match_reference.npz",)
+NETWORK = re.compile(r"time_series_(\d+)\.pt")  # one file per network, numbered from 0
+UNFINGERPRINTED = ("package.json", "MODEL_CARD.md", "SHA256SUMS")  # the fingerprint covers every other file
+# the arrays each file holds, and no others
+ARRAYS = {
+    "fit_templates.npz": ("cls", "template", "bin", "rest", "rest_grid", "centres", "edges", "wave"),
+    "light_curves.npz": (
+        "classes",
+        "z_nodes",
+        "window",
+        "mean",
+        "psi2",
+        "loadings",
+        "band_edges",
+        "profile_wavelength",
+        "profile_sigma",
+    ),
+    "fit_errors.npz": ("f", "colour"),
+    "comparison_templates.npz": ("cls", "template", "bin", "rest", "edges", "wave"),
+    "salt_templates.npz": ("cls", "template", "bin", "rest", "rest_grid", "centres", "edges", "wave"),
+    "salt_colour_law.npz": ("wave", "colorlaw"),
+    "match_reference.npz": ("spectra", "light_curve", "snr", "group"),
+}
+RANGED = ("peak_mjd", "sn_ia_x1", "sn_ia_c")  # the quantities whose 68% ranges a model may scale
+MAX_BYTES = 2 * 10**9  # the most a package's files may hold, as they are read into memory (the released one: 0.2 GB)
 UPGRADE = "Upgrade STRIDER (git pull, then pip install .), or use a model package made for this version"
 DAMAGED = "the package is damaged. Download it again"
 ANY = None
-SOURCE_METHOD = "balanced-affine-logit"  # the source probability's calibration (`strider.posterior.source_probability`)
-# the keys a package declares and the values this STRIDER implements; any other key is refused
-IMPLEMENTED = {
-    "data.class_scheme": ("hourglass_15",),
-    "observation.wavelength_min": ANY,
-    "observation.wavelength_max": ANY,
-    "observation.wavelength_bins": ANY,
-    "model.classes": ANY,
-    "model.dropout": ANY,
-    "model.redshift_min": ANY,
-    "model.redshift_max": ANY,
-    "model.redshift_bins": ANY,
-    "model.redshift_prior": ("flat_z", "flat_log1p"),
-    "model.redshift_spacing": ("log1p", "linear"),
-    "model.evidence_use_visit_count_and_span": (True, False),
-    "model.evidence_visit_count_reference": ANY,
-    "reference.attention_heads": ANY,
-    "reference.continuum_width_km_s": ANY,
-    "reference.edge_taper_fraction": ANY,
-    "reference.edge_trim_fraction": ANY,
-    "reference.encoder_feedforward_multiplier": ANY,
-    "reference.fine_class_temperature": ANY,
-    "reference.minimum_encoder_support": ANY,
-    "reference.minimum_profile_support": ANY,
-    "reference.minimum_relative_spectral_precision": ANY,
-    "reference.minimum_rest_fraction": ANY,
-    "reference.minimum_shared_fraction": ANY,
-    "reference.phase_edges_days": ANY,
-    "reference.token_dim": ANY,
-    "reference.token_pool_size": ANY,
-    "fusion.spectrum_weight": ANY,
-    "fusion.brightness_weight": ANY,
-    "match_strength.high": ANY,
-    "match_strength.medium": ANY,
-    "match_strength.second_redshift": ANY,
+# the wavelength bins and input rules every part reads (`strider.preprocess`), fixed in code
+INPUT_SETTINGS = {
+    "wavelength_min": float(preprocess.ROW_EDGES[0]),
+    "wavelength_max": float(preprocess.ROW_EDGES[-1]),
+    "rows": len(preprocess.ROW_EDGES) - 1,
+    "minimum_pixels": preprocess.MINIMUM_PIXELS,
+    "minimum_rows": preprocess.MINIMUM_ROWS,
+    "level_min": preprocess.LEVEL_RANGE[0],
+    "level_max": preprocess.LEVEL_RANGE[1],
+    "level_coverage": preprocess.BAND_COVER,
+    "vast_error": preprocess.VAST_ERROR,
+    "vast_snr": preprocess.VAST_SNR,
 }
+
+
+def implemented():
+    """The ``section.name`` keys a package's ``model_config.json`` may declare, with the value this STRIDER fixes for
+    each (ANY for any value); any other key is refused."""
+    from .derived import SETTINGS as DERIVED
+    from .spectral_fit import SETTINGS
+
+    fixed = {f"fit.{name}": (value,) for name, value in SETTINGS.items()}
+    fixed |= {f"inputs.{name}": (value,) for name, value in INPUT_SETTINGS.items()}
+    fixed |= {f"derived.{name}": (value,) for name, value in DERIVED.items()}
+    return {
+        "model.classes": ANY,
+        "model.redshift_min": ANY,
+        "model.redshift_max": ANY,
+        "model.redshift_bins": ANY,
+        "model.redshift_prior": ("flat_z", "flat_log1p"),
+        "model.redshift_spacing": ("log1p", "linear"),
+        "fusion.fit_weight": ANY,
+        "fusion.time_series_weight": ANY,
+        "fusion.free_brightness_ratio": ANY,
+        "fusion.exposure_scale": ANY,
+        "fusion.class_floor": ANY,
+        "class_confidence.high": ANY,
+        "class_confidence.medium": ANY,
+        "derived.template_av": ANY,
+        "derived.colour_spread": ANY,
+        "derived.colour_spread_default": ANY,
+        "derived.sn_ia_x1": ANY,
+        "derived.range_scale": ANY,
+        "derived.noise_scale_range": ANY,
+    } | fixed
 
 
 @dataclass
 class Package:
     """A checked model package.
 
-    Parameters
-    ----------
-    path : pathlib.Path
-        Where it was read from.
-    info, config, preprocessing, calibration, priors : dict
-        The contents of ``package.json``, ``model_config.json``, ``preprocessing.json``, ``calibration.json`` and
-        ``priors.json``.
-    card : str
-        The model card.
-    redshift_grid, wavelength_grid : numpy.ndarray
-        The candidate redshifts and the observer-frame wavelength grid in Å.
-    weights, spectral_model : dict
-        The contents of ``weights.pt`` and ``spectral_model.pt``.
-    brightness : dict of str to numpy.ndarray
-        The contents of ``brightness.npz``: the brightness term's tables (`strider.brightness.BrightnessTerm`), its
-        ``classes``, ``band_edges`` and the noise profile, ``profile_wavelength`` and ``profile_sigma``.
+    path: where it was read from
+    info, config, priors: the contents of ``package.json``, ``model_config.json`` and ``priors.json``
+    card: the model card
+    redshift_grid: the grid redshifts
+    fit: the joint spectral fit's ``templates``, ``light_curves`` and ``errors`` (dicts of arrays) and error ``profile``
+    comparison: the template similarity's ``state`` and ``templates``
+    time_series: the networks' ``states``, training ``priors`` (networks, classes, z) and error ``profile``
+    derived: the derived outputs' ``sn_ia_templates``, ``colour_law``, template ``names`` and ``reference`` scores
+    files_sha256: the sha256 of ``SHA256SUMS``, which identifies every file of the package
     """
 
     path: Path
     info: dict
     config: dict
-    preprocessing: dict
-    calibration: dict
     priors: dict
     card: str
     redshift_grid: np.ndarray
-    wavelength_grid: np.ndarray
-    weights: dict
-    spectral_model: dict
-    brightness: dict
+    fit: dict
+    comparison: dict
+    time_series: dict
+    derived: dict
     files_sha256: str = ""
+
+    @property
+    def format_version(self) -> int:
+        return self.info["format_version"]
 
 
 def fingerprint(config, digests):
-    """The model's identity: the sha256 of the canonical JSON of its declared config and of the sha256 of each of
-    `FINGERPRINT_FILES`, given by name in ``digests``."""
-    identity = {"model_config": config} | {name: digests[name] for name in FINGERPRINT_FILES}
+    """The model's identity: the sha256 of the canonical JSON of its declared config and of the sha256 of each of its
+    other files but ``package.json``, ``MODEL_CARD.md`` and ``SHA256SUMS``, given by name in ``digests``."""
+    skipped = (*UNFINGERPRINTED, "model_config.json")
+    identity = {"model_config": config} | {name: digests[name] for name in sorted(digests) if name not in skipped}
     text = json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def read_package(path):
-    """Read and check a model package.
-
-    Parameters
-    ----------
-    path : str or path-like
-        A package directory or its ``.tar.gz``.
-
-    Returns
-    -------
-    Package
-
-    Raises
-    ------
-    FileNotFoundError
-        If there is no package at ``path``.
-    ValueError
-        If any check fails, saying which file is wrong and what to do.
-    """
+    """Read and check the model package at ``path``, a directory or its ``.tar.gz``. Raises FileNotFoundError if
+    there is none, and ValueError, saying which file is wrong and what to do, if a check fails."""
     path = Path(path)
     files = _read_files(path)
     try:
@@ -170,81 +195,104 @@ def read_card(path):
 def _check(path, files):
     import torch
 
-    digests = _check_files(files)
-    info, config = json.loads(files["package.json"]), json.loads(files["model_config.json"])
-    if (info.get("format"), info.get("format_version")) != (FORMAT, FORMAT_VERSION):
+    try:
+        info = json.loads(files["package.json"])
+    except (KeyError, ValueError):
+        info = {}
+    info = info if isinstance(info, dict) else {}
+    version = info.get("format_version")
+    if info.get("format") != FORMAT or version not in FORMAT_VERSIONS:
         raise ValueError(
-            f"the package has format {info.get('format')!r} {info.get('format_version')!r}, and this "
-            f"STRIDER reads {FORMAT!r} {FORMAT_VERSION}. " + UPGRADE
+            f"the package has format {info.get('format')!r} {version!r}, and this STRIDER reads {FORMAT!r} "
+            f"{' or '.join(map(str, FORMAT_VERSIONS))}. " + UPGRADE
         )
+    digests = _check_files(files)
+    config = json.loads(files["model_config.json"])
     if fingerprint(config, digests) != info["fingerprint"]:
         raise ValueError("its files do not match its fingerprint; " + DAMAGED)
     _check_implemented(config)
     weights = list(config["fusion"].values())
     if not all(_number(weight) and weight > 0.0 for weight in weights):
         raise ValueError(f"model_config.json has the fusion weights {weights}, which must be positive; " + DAMAGED)
-    levels = config["match_strength"]
+    levels = config["class_confidence"]
     if not (all(_number(level) and level > 0 for level in levels.values()) and levels["high"] > levels["medium"]):
         raise ValueError(
-            f"model_config.json has the match-strength levels {levels}, which must be positive, high above medium; "
-            + DAMAGED
+            f"model_config.json has the class-confidence levels {levels}, which must be positive, high above "
+            "medium; " + DAMAGED
         )
-    preprocessing = json.loads(files["preprocessing.json"])
-    _check_preprocessing(preprocessing, config)
-
-    grids = {key: np.load(io.BytesIO(files[f"{key}.npy"])) for key in ("redshift_grid", "wavelength_grid")}
-    grid = preprocessing["wavelength_grid"]
-    described = np.geomspace(grid["minimum"], grid["maximum"], grid["bins"])
-    packaged = grids["wavelength_grid"]
-    if packaged.shape != described.shape or not np.allclose(packaged, described, rtol=1e-12, atol=0.0):
-        raise ValueError("wavelength_grid.npy does not match preprocessing.json; " + DAMAGED)
-    if not np.array_equal(grids["redshift_grid"], redshift_grid(config["model"])):
+    grid = np.load(io.BytesIO(files["redshift_grid.npy"]), allow_pickle=False)
+    if not np.array_equal(grid, redshift_grid(config["model"])):
         raise ValueError("redshift_grid.npy does not match model_config.json; " + DAMAGED)
     if info["redshift_grid"]["prior_measure"] != config["model"]["redshift_prior"]:
         raise ValueError("package.json and model_config.json give different redshift prior measures; " + DAMAGED)
     classes = config["model"]["classes"]
-    if info["classes"] != classes:
-        raise ValueError(f"package.json has the classes {info['classes']} and model_config.json {classes}; " + DAMAGED)
-
-    calibration = json.loads(files["calibration.json"])
-    _check_calibration(calibration, info, classes)
-    weights, spectral_model = (
-        torch.load(io.BytesIO(files[key]), map_location="cpu", weights_only=True)
-        for key in ("weights.pt", "spectral_model.pt")
-    )
-    prefix = SPECTRAL_MODEL_PREFIX
-    trained = {key.removeprefix(prefix): value for key, value in weights.items() if key.startswith(prefix)}
-    packaged = spectral_model["state_dict"]
-    if trained.keys() != packaged.keys() or not all(torch.equal(trained[key], packaged[key]) for key in trained):
-        raise ValueError("weights.pt and spectral_model.pt hold different spectral models; " + DAMAGED)
-    _check_phase_bins(weights, spectral_model, config["reference"])
-    _check_masks(weights, spectral_model["coverage_counts"].numpy(), config["reference"]["minimum_profile_support"])
-    brightness = dict(np.load(io.BytesIO(files["brightness.npz"]), allow_pickle=False))
-    _check_brightness(brightness, classes, grids["redshift_grid"])
+    if info["classes"] != classes or len(set(classes)) != len(classes):
+        raise ValueError(
+            f"package.json has the classes {info['classes']} and model_config.json {classes}, which must be the "
+            "same, each once; " + DAMAGED
+        )
+    if classes[0] != "Ia":
+        raise ValueError(
+            f"model_config.json's first class is {classes[0]!r}; it must be Ia, the class of the SN Ia templates; "
+            + DAMAGED
+        )
     priors = json.loads(files["priors.json"])
     if "fine_to_output" not in priors:
         raise ValueError("priors.json has no subtypes, which this STRIDER needs. " + UPGRADE)
+    if set(priors["fine_to_output"].values()) != set(classes):
+        raise ValueError("priors.json does not name the model's classes; " + DAMAGED)
+    arrays = {name: _arrays(name, files[name]) for name in ARRAYS if name in files}
+    rows = INPUT_SETTINGS["rows"]
+    fit = {
+        "templates": arrays["fit_templates.npz"],
+        "light_curves": arrays["light_curves.npz"],
+        "errors": arrays["fit_errors.npz"],
+        "profile": _profile("error_profile.npy", files, rows),
+    }
+    _check_fit(fit, classes, grid)
+    comparison = {
+        "state": torch.load(io.BytesIO(files["comparison.pt"]), map_location="cpu", weights_only=True),
+        "templates": arrays["comparison_templates.npz"],
+    }
+    _check_templates("comparison_templates.npz", comparison["templates"], classes, rows)
+    priors_of_networks = np.load(io.BytesIO(files["time_series_priors.npy"]), allow_pickle=False)
+    _check_time_series(priors_of_networks, files, classes, len(grid))
+    time_series = {
+        "states": [
+            torch.load(io.BytesIO(files[f"time_series_{k}.pt"]), map_location="cpu", weights_only=True)
+            for k in range(len(priors_of_networks))
+        ],
+        "priors": priors_of_networks.astype(np.float64),
+        "profile": _profile("time_series_error_profile.npy", files, rows),
+    }
+    derived = {
+        "sn_ia_templates": arrays["salt_templates.npz"],
+        "colour_law": arrays["salt_colour_law.npz"],
+        "names": json.loads(files["template_names.json"]),
+        "reference": arrays.get("match_reference.npz"),
+    }
+    _check_derived(derived, config["derived"], classes)
     return Package(
         path=path,
         info=info,
         config=config,
-        preprocessing=preprocessing,
-        calibration=calibration,
         priors=priors,
         card=files["MODEL_CARD.md"].decode("utf-8"),
-        weights=weights,
-        spectral_model=spectral_model,
-        brightness=brightness,
+        redshift_grid=grid,
+        fit=fit,
+        comparison=comparison,
+        time_series=time_series,
+        derived=derived,
         files_sha256=hashlib.sha256(files["SHA256SUMS"]).hexdigest(),
-        **grids,
     )
 
 
 def _read_files(path):
     """The package's files by name, from a directory or a ``.tar.gz``, leaving out hidden files (``.DS_Store``)."""
     if path.is_dir():
-        items = (item for item in path.iterdir() if item.is_file())
-        return {item.name: item.read_bytes() for item in items if not item.name.startswith(".")}
+        items = [item for item in path.iterdir() if item.is_file() and not item.name.startswith(".")]
+        _check_size(path, sum(item.stat().st_size for item in items))
+        return {item.name: item.read_bytes() for item in items}
     if not path.is_file():
         raise FileNotFoundError(f"no model package at {path}")
     with tarfile.open(path, "r:gz") as archive:
@@ -252,7 +300,17 @@ def _read_files(path):
         parts = [Path(member.name).parts for member in members]
         if len({part[0] for part in parts}) != 1 or any(len(part) > 2 for part in parts):
             raise ValueError(f"model package {path}: the archive should hold a single directory; {DAMAGED}")
-        return {Path(m.name).name: archive.extractfile(m).read() for m in members if m.isfile()}
+        members = [member for member in members if member.isfile()]  # a link is not read, so it counts as missing
+        _check_size(path, sum(member.size for member in members))
+        return {Path(m.name).name: archive.extractfile(m).read() for m in members}
+
+
+def _check_size(path, size):
+    if size > MAX_BYTES:
+        raise ValueError(
+            f"model package {path}: its files hold {size / 1e9:.3g} GB, more than the {MAX_BYTES / 1e9:.3g} GB a "
+            f"package may; {DAMAGED}"
+        )
 
 
 def _check_files(files):
@@ -271,17 +329,23 @@ def _check_files(files):
     for name, digest in listed.items():
         if name not in files or hashlib.sha256(files[name]).hexdigest() != digest:
             raise ValueError(f"{name} is missing or does not match its checksum; {DAMAGED}")
+    unknown = sorted(set(files) - set(REQUIRED) - set(OPTIONAL) - {name for name in files if NETWORK.fullmatch(name)})
+    if unknown:
+        raise ValueError(f"the package holds {', '.join(unknown)}, which this STRIDER does not read. " + UPGRADE)
     return listed
 
 
 def _check_implemented(config):
+    if not (isinstance(config, dict) and all(isinstance(values, dict) for values in config.values())):
+        raise ValueError("model_config.json does not give its settings by section; " + DAMAGED)
+    allowed_values = implemented()
     declared = {f"{section}.{name}": value for section, values in config.items() for name, value in values.items()}
-    unknown = sorted(declared.keys() - IMPLEMENTED.keys())
+    unknown = sorted(declared.keys() - allowed_values.keys())
     if unknown:
         raise ValueError(
             f"model_config.json uses {', '.join(unknown)}, which this STRIDER does not implement. " + UPGRADE
         )
-    for key, allowed in IMPLEMENTED.items():
+    for key, allowed in allowed_values.items():
         if key not in declared:
             raise ValueError(f"model_config.json lacks {key}; " + DAMAGED)
         if allowed is not ANY and declared[key] not in allowed:
@@ -291,145 +355,187 @@ def _check_implemented(config):
             )
 
 
-def _check_preprocessing(preprocessing, config):
-    grid, observation = preprocessing["wavelength_grid"], config["observation"]
-    if (grid["minimum"], grid["maximum"], grid["bins"], grid["spacing"]) != (
-        observation["wavelength_min"],
-        observation["wavelength_max"],
-        observation["wavelength_bins"],
-        "log",
-    ):
-        raise ValueError("preprocessing.json and model_config.json give different wavelength grids; " + DAMAGED)
-    if preprocessing["wavelength_frame"] != "observer" or preprocessing["wavelength_unit"] != "angstrom":
-        raise ValueError("preprocessing.json expects wavelengths other than observer-frame Å. " + UPGRADE)
-    if preprocessing["wavelength_support"] not in ("complete", "visits") or not preprocessing["flux_error_input"]:
-        raise ValueError(
-            "preprocessing.json does not require full wavelength coverage and flux errors, which this "
-            "STRIDER needs. " + UPGRADE
-        )
+def _arrays(name, data):
+    """The arrays of an ``.npz`` file, which must be those `ARRAYS` lists for it."""
+    with np.load(io.BytesIO(data), allow_pickle=False) as found:
+        arrays = {key: found[key] for key in found.files}
+    missing = [key for key in ARRAYS[name] if key not in arrays]
+    if missing:
+        raise ValueError(f"{name} lacks {', '.join(missing)}; " + DAMAGED)
+    extra = sorted(set(arrays) - set(ARRAYS[name]))
+    if extra:
+        raise ValueError(f"{name} holds {', '.join(extra)}, which this STRIDER does not read. " + UPGRADE)
+    return arrays
 
 
-def phase_bin_weights(nodes, edges, coverage, minimum):
-    """(classes, phase bins, nodes) float32: the weights on the spectral model's nodes that average it over each
-    phase bin, interpolated linearly between the nodes (trapezoids on the nodes are exact), using only the nodes
-    with ``minimum`` training spectra at some pixel of ``coverage`` (classes, nodes, pixels), renormalised."""
-    nodes, edges = np.asarray(nodes, np.float64), np.asarray(edges, np.float32).astype(np.float64)
-    weights = np.zeros((len(edges) - 1, len(nodes)))
-    for index, (low, high) in enumerate(zip(edges[:-1], edges[1:])):
-        points = np.unique(np.concatenate([[low, high], nodes[(nodes > low) & (nodes < high)]]))
-        hats = np.stack([np.interp(points, nodes, row) for row in np.eye(len(nodes))], axis=-1)
-        weights[index] = (np.diff(points)[:, None] * (hats[1:] + hats[:-1])).sum(0) / (2.0 * (high - low))
-    weights = weights[None] * (coverage.max(-1) >= minimum)[:, None, :]
-    total = weights.sum(-1, keepdims=True)
-    return np.divide(weights, total, out=np.zeros_like(weights), where=total > 0.0).astype(np.float32)
+def _profile(name, files, rows):
+    """An error profile: one positive, finite error per wavelength bin."""
+    profile = np.load(io.BytesIO(files[name]), allow_pickle=False)
+    if profile.shape != (rows,) or not (np.isfinite(profile).all() and (profile > 0).all()):
+        raise ValueError(f"{name} does not give a positive error for each of the {rows} wavelength bins; " + DAMAGED)
+    return profile.astype(np.float64)
 
 
-def _check_phase_bins(weights, spectral_model, settings):
-    """The phase nodes and phase-bin weights in weights.pt must be those built from spectral_model.pt."""
-    nodes = spectral_model["phase_nodes_days"].numpy().astype(np.float32)
-    built = phase_bin_weights(
-        nodes,
-        settings["phase_edges_days"],
-        spectral_model["coverage_counts"].numpy(),
-        settings["minimum_profile_support"],
-    )
-    packaged = [weights[f"roman_reference.{name}"].numpy() for name in ("phase_nodes_days", "window_weight")]
-    if not all(
-        found.dtype == np.float32 and np.array_equal(found, expected)
-        for found, expected in zip(packaged, (nodes, built))
-    ):
-        raise ValueError(
-            "weights.pt's phase nodes and phase-bin weights are not those built from spectral_model.pt "
-            "and model_config.json; " + DAMAGED
-        )
+def _increasing(values):
+    values = np.asarray(values)
+    return values.ndim == 1 and len(values) >= 2 and np.isfinite(values).all() and bool(np.all(np.diff(values) > 0))
 
 
-def _check_masks(weights, coverage, minimum):
-    """The masks of the reference spectra in weights.pt are authoritative, and must agree with the training coverage
-    (class, node, rest pixel): a reference spectrum averages the nodes where its phase-bin weight is positive, and its
-    mask holds the pixels where each of them has ``minimum`` training spectra; it is supported where its mask holds
-    any pixel."""
-    used = weights["roman_reference.window_weight"].numpy() > 0.0
-    enough = coverage >= minimum
-    expected = used.any(-1)[..., None] & np.all(~used[..., None] | enough[:, None], axis=2)
-    mask = weights["roman_reference.coadd_profile_mask"].numpy()
-    supported = weights["roman_reference.coadd_profile_supported"].numpy()
-    if not (np.array_equal(mask, expected) and np.array_equal(supported, mask.any(-1))):
-        raise ValueError(
-            "the reference-spectrum masks in weights.pt do not agree with the training coverage in "
-            "spectral_model.pt; " + DAMAGED
-        )
+def _check_templates(name, templates, classes, rows):
+    """Rest-frame templates: each of a class of the model and of a phase bin between the edges, with the wavelength
+    bins' wavelengths."""
+    cls, phase, rest = (np.asarray(templates[key]) for key in ("cls", "bin", "rest"))
+    edges, wave = templates["edges"], templates["wave"]
+    shapes = cls.shape == phase.shape == templates["template"].shape == rest.shape[:1] and rest.ndim == 2
+    if not shapes or not all(np.issubdtype(a.dtype, np.integer) for a in (cls, phase, templates["template"])):
+        refuse = "does not give each template a whole class, number and phase bin"
+        raise ValueError(f"{name} {refuse}; " + DAMAGED)
+    if len(cls) == 0 or cls.min() < 0 or cls.max() >= len(classes):
+        raise ValueError(f"{name} has templates of classes the model does not have; " + DAMAGED)
+    if not (_increasing(edges) and phase.min() >= 0 and phase.max() < len(edges) - 1):
+        raise ValueError(f"{name} has phase bins that do not increase or that its templates fall outside; " + DAMAGED)
+    if not (np.shape(wave) == (rows,) and _increasing(wave)):
+        raise ValueError(f"{name} does not give the wavelengths of the {rows} wavelength bins; " + DAMAGED)
 
 
-def _check_brightness(brightness, classes, grid):
-    """The brightness term's tables: finite float64, for the model's classes and the bands `strider.bands` makes, of
-    consistent shapes and within their bounds, with template redshifts that cover the redshift grid."""
-    from .brightness import STEP
-
-    def refuse(problem):
-        raise ValueError(f"brightness.npz {problem}; " + DAMAGED)
-
-    names = [str(name) for name in brightness["classes"]]
-    if names != classes:
-        refuse(f"has the classes {names}, not the model's")
-    if not np.array_equal(brightness["band_edges"], EDGES):
-        raise ValueError(f"brightness.npz has the band edges {brightness['band_edges']}, not {EDGES}. " + UPGRADE)
-    tables = {name: brightness[name] for name in (*BRIGHTNESS_TABLES, "profile_wavelength", "profile_sigma")}
-    if not all(table.dtype == np.float64 and np.isfinite(table).all() for table in tables.values()):
-        refuse("holds tables that are not finite float64")
-    nodes, window, error = tables["z_nodes"], tables["window"], tables["discrepancy"]
-    if nodes.ndim != 1 or len(nodes) < 2 or np.any(np.diff(nodes) <= 0):
-        refuse("has template redshifts that do not increase")
-    if nodes[0] > np.log1p(float(grid[0])) or nodes[-1] < np.log1p(float(grid[-1])):
-        refuse("has template redshifts that do not cover the redshift grid")
-    phases = (window[1] - window[0]) / STEP + 1 if window.shape == (2,) else 0.0
-    if phases < 2 or phases != round(phases):
-        refuse(f"has the phase window {window}, which must increase in steps of {STEP:g} day")
-    shape = (len(classes), len(EDGES) - 1, len(nodes), round(phases))
-    if not tables["mean"].shape == tables["psi2"].shape == tables["loadings"].shape[:-1] == shape:
-        refuse(f"has mean, psi2 and loadings not of the shape {shape} (and modes)")
-    if np.any(tables["psi2"] < 0) or tables["tau"].shape != (2,) or np.any(tables["tau"] <= 0):
-        refuse("has a negative psi2, or tau not two positive scales")
-    if error.shape != (len(classes), 5):
-        refuse(f"has a discrepancy of shape {error.shape}, not {(len(classes), 5)}")
-    kappa, ell, rho, kappa_wide, wide = error.T
-    if np.any((kappa <= 0) | (ell <= 0) | (kappa_wide <= 0) | (rho < 0) | (rho > 1) | (wide < 0) | (wide > 1)):
-        refuse("has a discrepancy outside its bounds: kappa, ell and kappa_wide above 0, rho and wide from 0 to 1")
-    wavelength, sigma = tables["profile_wavelength"], tables["profile_sigma"]
-    if (
-        wavelength.ndim != 1
-        or wavelength.shape != sigma.shape
-        or np.any(np.diff(wavelength) <= 0)
-        or np.any(sigma <= 0)
-    ):
-        refuse("has a noise profile without increasing wavelengths and positive errors")
-
-
-def _check_calibration(calibration, info, classes):
-    """The source probability's calibration: fitted for this model, or not fitted."""
-    if calibration["status"] not in ("fitted", "not_fitted"):
-        raise ValueError(f"calibration.json has status {calibration['status']!r}. " + UPGRADE)
-    if calibration["status"] != info["calibration_status"]:
-        raise ValueError("package.json and calibration.json give different calibration statuses; " + DAMAGED)
-    if calibration["status"] == "not_fitted":
-        return
-    if calibration["fingerprint"] != info["fingerprint"] or calibration["classes"] != classes:
-        raise ValueError("calibration.json was fitted for another model; " + DAMAGED)
-    fit = calibration["source_probability"]
-    if fit["method"] != SOURCE_METHOD:
-        raise ValueError(
-            f"calibration.json has a {fit['method']!r} source probability; this STRIDER reads "
-            f"{SOURCE_METHOD!r}. " + UPGRADE
-        )
+def _check_fit(fit, classes, grid):
+    """The joint spectral fit's files: templates on an even rest-frame grid with phases inside their edges, class
+    light curves covering the model's redshifts, and a template error for each class and phase."""
+    templates, curves, errors = fit["templates"], fit["light_curves"], fit["errors"]
+    _check_templates("fit_templates.npz", templates, classes, INPUT_SETTINGS["rows"])
+    rest_grid, centres, edges = templates["rest_grid"], templates["centres"], templates["edges"]
+    if not (_increasing(rest_grid) and np.allclose(np.diff(rest_grid), rest_grid[1] - rest_grid[0])):
+        raise ValueError("fit_templates.npz has rest wavelengths not in even steps; " + DAMAGED)
+    if templates["rest"].shape[1] != len(rest_grid):
+        raise ValueError("fit_templates.npz has templates not on its rest wavelengths; " + DAMAGED)
     if not (
-        all(_number(fit[name]) for name in ("slope", "intercept", "weak_source_below"))
-        and fit["slope"] > 0
-        and 0 <= fit["weak_source_below"] <= 1
+        _increasing(centres) and len(edges) == len(centres) + 1 and edges[0] <= centres[0] < centres[-1] <= edges[-1]
     ):
         raise ValueError(
-            "calibration.json's source probability needs a positive slope, a finite intercept and a cut-off from 0 to "
-            "1; " + DAMAGED
+            "fit_templates.npz has template phases that are out of order or outside their phase bins; " + DAMAGED
         )
+    names = [str(name) for name in curves["classes"]]
+    if names != classes:
+        raise ValueError(f"light_curves.npz has the classes {names}, not the model's; " + DAMAGED)
+    floats = [curves[key] for key in ARRAYS["light_curves.npz"][1:]]
+    if not all(a.dtype == np.float64 and np.isfinite(a).all() for a in floats):
+        raise ValueError("light_curves.npz holds tables that are not finite float64; " + DAMAGED)
+    nodes, window = curves["z_nodes"], curves["window"]
+    if not _increasing(nodes) or nodes[0] > np.log1p(float(grid[0])) or nodes[-1] < np.log1p(float(grid[-1])):
+        raise ValueError("light_curves.npz has redshift nodes that do not increase over the redshift grid; " + DAMAGED)
+    days = window[1] - window[0] + 1 if window.shape == (2,) else 0
+    shape = (len(classes), 4, len(nodes), int(days))
+    if not (days >= 2 and curves["mean"].shape == curves["psi2"].shape == curves["loadings"].shape[:-1] == shape):
+        raise ValueError(f"light_curves.npz has light curves not of the shape {shape} (and modes); " + DAMAGED)
+    if np.any(curves["psi2"] < 0) or not (_increasing(curves["band_edges"]) and len(curves["band_edges"]) == 5):
+        raise ValueError("light_curves.npz has a negative spread, or not four bands; " + DAMAGED)
+    if not (
+        _increasing(curves["profile_wavelength"])
+        and np.shape(curves["profile_sigma"]) == np.shape(curves["profile_wavelength"])
+        and (curves["profile_sigma"] > 0).all()
+    ):
+        raise ValueError(
+            "light_curves.npz has a noise profile without increasing wavelengths and positive errors; " + DAMAGED
+        )
+    f, colour = errors["f"], errors["colour"]
+    if f.shape != (len(classes), len(centres)) or not (np.isfinite(f).all() and (f >= 0).all()):
+        raise ValueError("fit_errors.npz does not give a template error for each class and template phase; " + DAMAGED)
+    if colour.shape != () or not (np.isfinite(colour) and colour > 0):
+        raise ValueError("fit_errors.npz has a colour freedom that is not one positive number; " + DAMAGED)
+
+
+def _check_time_series(priors, files, classes, cells):
+    """The networks: one file each, numbered from 0, as many as their priors; each prior a finite, non-negative map
+    over the model's classes and redshifts, every network starting each class at the same redshift."""
+    count = len(priors)
+    numbered = sorted(int(NETWORK.fullmatch(name).group(1)) for name in files if NETWORK.fullmatch(name))
+    if count == 0 or numbered != list(range(count)):
+        raise ValueError(
+            f"the package has the networks {numbered} and priors for {count}; it needs time_series_0.pt to "
+            f"time_series_{max(count, 1) - 1}.pt, one per prior; " + DAMAGED
+        )
+    if priors.shape != (count, len(classes), cells) or not (np.isfinite(priors).all() and (priors >= 0).all()):
+        raise ValueError(
+            "time_series_priors.npy does not give each network a prior over the model's classes and redshifts; "
+            + DAMAGED
+        )
+    if any((training_starts(prior[None]) != training_starts(priors[:1])).any() for prior in priors):
+        raise ValueError(
+            "time_series_priors.npy starts a class at different redshifts in different networks; " + DAMAGED
+        )
+
+
+def _check_derived(derived, settings, classes):
+    """The derived outputs' files and settings: SN Ia templates, one x1 each; a colour law; template names; colour
+    spreads; range scales; two noise-scale ranges; and reference scores with their S/N and class group."""
+    templates = derived["sn_ia_templates"]
+    _check_templates("salt_templates.npz", templates, classes, INPUT_SETTINGS["rows"])
+    keys = np.unique(np.asarray(templates["template"]))
+    if np.any(templates["cls"] != 0) or len(settings["sn_ia_x1"]) != len(keys):
+        raise ValueError(
+            "salt_templates.npz does not hold SN Ia templates, one for each x1 of model_config.json; " + DAMAGED
+        )
+    law = derived["colour_law"]
+    if not (_increasing(law["wave"]) and np.shape(law["colorlaw"]) == np.shape(law["wave"])):
+        raise ValueError("salt_colour_law.npz does not give the colour law at increasing wavelengths; " + DAMAGED)
+    names = derived["names"]
+    if not (isinstance(names, dict) and all(isinstance(v, str) and k.isdigit() for k, v in names.items())):
+        raise ValueError("template_names.json does not name templates by their number; " + DAMAGED)
+    spread = settings["colour_spread"]
+    numbers_ok = isinstance(spread, dict) and all(
+        _number(v) and v >= 0 for v in (*spread.values(), settings["colour_spread_default"])
+    )
+    if not (numbers_ok and set(spread) <= set(classes) and _number(settings["template_av"])):
+        raise ValueError("model_config.json's derived colour spreads are not for the model's classes; " + DAMAGED)
+    scale = settings["range_scale"]
+    if not (isinstance(scale, dict) and set(scale) <= set(RANGED) and all(_scale(v, classes) for v in scale.values())):
+        raise ValueError(
+            f"model_config.json's range scales must be positive, for {', '.join(RANGED)}, each a number or one by "
+            "class with a default; " + DAMAGED
+        )
+    ranges = settings["noise_scale_range"]
+    if not (
+        isinstance(ranges, list)
+        and len(ranges) == 2
+        and all(isinstance(r, list) and len(r) == 2 and all(_number(v) for v in r) and 0 < r[0] < r[1] for r in ranges)
+    ):
+        raise ValueError("model_config.json's noise-scale ranges are not two ranges of positive numbers; " + DAMAGED)
+    reference = derived["reference"]
+    if reference is not None:
+        from .derived import MATCH_BANDS
+        from .posterior import class_groups
+
+        parts = [np.asarray(reference[part]) for part in ARRAYS["match_reference.npz"]]
+        snr, group = parts[2], parts[3]
+        if not (
+            all(part.ndim == 1 and len(part) == len(snr) for part in parts)
+            and np.issubdtype(snr.dtype, np.floating)
+            and np.isfinite(snr).all()
+            and (snr >= MATCH_BANDS[0]).all()
+            and set(group.astype(str)) <= set(class_groups(classes))
+        ):
+            raise ValueError(
+                "match_reference.npz does not give each reference transient's scores, its S/N from "
+                f"{MATCH_BANDS[0]:g} and its answer's class group; " + DAMAGED
+            )
+
+
+def training_starts(priors):
+    """Each class's first grid redshift (an index) with a training prior above 0 in any of the networks' priors
+    (networks, classes, z); -1 for a class with none."""
+    filled = (np.asarray(priors) > 0).any(0)
+    return np.where(filled.any(-1), filled.argmax(-1), -1)
+
+
+def _scale(value, classes):
+    """Whether a range scale is a positive number, or positive numbers by class name with a ``default``."""
+    if isinstance(value, dict):
+        return (
+            "default" in value
+            and set(value) <= {"default", *classes}
+            and all(_number(v) and v > 0 for v in value.values())
+        )
+    return _number(value) and value > 0
 
 
 def _number(value):

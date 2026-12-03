@@ -14,8 +14,6 @@ venv/
 
 # Generated
 strider/_version.py
-docs/_build/
-docs/api/
 
 # Editors and systems
 .DS_Store

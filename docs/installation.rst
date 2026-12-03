@@ -1,8 +1,8 @@
 Installation
 ============
 
-Install STRIDER from a clone. You need Python 3.11 or newer and PyTorch. The commands
-below install the CPU build; for a GPU, install PyTorch as pytorch.org describes.
+STRIDER needs Python 3.11 or newer and PyTorch. Install it from a clone of the repository. The commands below install
+the CPU build of PyTorch; for a GPU, install PyTorch as pytorch.org describes.
 
 .. code-block:: console
 
@@ -11,16 +11,15 @@ below install the CPU build; for a GPU, install PyTorch as pytorch.org describes
     pip install torch --index-url https://download.pytorch.org/whl/cpu
     pip install .
 
-For ECSV files, SMDC spectrum files, evidence maps and redshift curves, also install astropy, h5py and qp:
-``pip install astropy h5py qp-prob``.
+For ECSV files, probability maps, redshift curves and reading results back as a table, install the extras
+too: ``pip install ".[io]"``.
 
-Then run ``strider check``. It downloads the model the first time, prints the versions, times the bundled example,
-and checks its results against the stored ones:
+Then run ``strider check``. It downloads the model (about 120 MB) the first time and checks that STRIDER gives the
+expected results:
 
 .. code-block:: console
 
     strider check
 
-The package is ``roman-snpit-strider``; you import ``strider`` and run ``strider``. Its version is read from git, so
-install from a clone with its ``.git`` folder, or from the git URL. Without network access, as in some containers, set
-``STRIDER_MODEL_DIR`` and run ``strider check`` while building the image, or load the model package file by path.
+Each process needs about 4 to 5 GB of memory, and up to about 9 GB for a transient with over 100 spectra. Without
+internet access when STRIDER runs, as in some containers, run ``strider check`` once beforehand to download the model.

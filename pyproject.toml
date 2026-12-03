@@ -1,6 +1,7 @@
 [project]
 name = "roman-snpit-strider"
-description = "Transient classification and redshift inference from Roman prism spectra"
+description = "Classification and redshifts of transients from Roman prism spectra"
+keywords = ["astronomy", "supernovae", "transients", "classification", "redshift", "Roman Space Telescope"]
 requires-python = ">=3.11"
 dynamic = ["version"]
 authors = [
@@ -15,7 +16,7 @@ maintainers = [
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
-  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
   "Topic :: Scientific/Engineering :: Astronomy",
 ]
 dependencies = [
@@ -41,18 +42,11 @@ strider = "strider.cli:main"
 io = [
   "astropy",
   "h5py",
+  "pandas",
   "qp-prob",
 ]
 test = [
   "pytest",
-  "pytest-doctestplus",
-]
-docs = [
-  "sphinx",
-  "sphinx-automodapi",
-]
-dev = [
-  "ruff",
 ]
 
 [project.urls]
@@ -72,7 +66,7 @@ zip-safe = false
 include-package-data = true
 
 [tool.setuptools.package-data]
-strider = ["data/*.parquet", "data/*.csv", "data/*.json", "tests/data/*.tar.gz", "tests/data/*.npz"]
+strider = ["data/*.parquet", "data/*.csv", "data/*.json", "tests/data/*.tar.gz"]
 
 [tool.setuptools.packages.find]
 namespaces = true
@@ -82,21 +76,14 @@ include = [
 
 [tool.setuptools_scm]
 version_file = "strider/_version.py"
-fallback_version = "0.1.dev0"  # an install without git history (a container build or a source archive)
+fallback_version = "0+unknown"  # an install without git history (a container build or a source archive)
 
 [tool.setuptools_scm.scm.git]
-# Only bare semver tags are versions; archive and legacy tags are ignored.
+# Only bare x.y.z tags are versions.
 describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "[0-9]*.[0-9]*.[0-9]*"]
 
 [tool.pytest.ini_options]
-testpaths = [
-  "strider",
-  "docs",
-]
-doctest_plus = "enabled"
-doctest_rst = "enabled"
-text_file_format = "rst"
-addopts = "--doctest-rst"
+testpaths = ["strider"]
 
 [tool.ruff]
 line-length = 120

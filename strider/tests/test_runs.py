@@ -88,7 +88,7 @@ def test_a_resume_needs_the_same_job_settings_and_input(model, objects, tmp_path
         with pytest.raises(ValueError, match=message):
             model.classify_many(objects, output, resume=True, **({"source": source} | changed))
     first, transient = next(iter(objects.items()))
-    changed = objects | {first: Transient(transient.visits[1:])}
+    changed = objects | {first: Transient(transient.spectra[1:])}
     with pytest.raises(ValueError, match=f"object {first} differs from the one the stopped run saved"):
         model.classify_many(changed, output, resume=True, source=source)
     fewer = {key: value for key, value in objects.items() if key != first}
@@ -119,7 +119,7 @@ def test_jobs_split_the_input_by_id_and_merge_joins_them(model, objects, tmp_pat
     record = merge([tmp_path / "job1.parquet", tmp_path / "job0.parquet"], tmp_path / "all.parquet")
     assert record["status"] == "complete" and record["jobs"] == [[0, 2], [1, 2]]
     assert sorted(pq.read_table(tmp_path / "all.parquet").column("object_id").to_pylist()) == sorted(objects)
-    with pytest.raises(ValueError, match="are not each of one run's once"):
+    with pytest.raises(ValueError, match="job 1/2 is missing: add it, or join what there is with --partial"):
         merge([tmp_path / "job0.parquet"], tmp_path / "half.parquet")
     assert merge([tmp_path / "job0.parquet"], tmp_path / "half.parquet", partial=True)["status"] == "partial"
     model.classify_many(objects, tmp_path / "other.parquet", job=(1, 2), classes=["Ia"], source=source)
@@ -134,7 +134,7 @@ def test_jobs_split_the_input_by_id_and_merge_joins_them(model, objects, tmp_pat
     for k in (0, 1):  # jobs of an input given in Python, with no file recorded, merge only as partial
         model.classify_many(objects, tmp_path / f"unknown{k}.parquet", job=(k, 2))
     unknown = [tmp_path / f"unknown{k}.parquet" for k in (0, 1)]
-    with pytest.raises(ValueError, match="come from a run whose input file is not recorded"):
+    with pytest.raises(ValueError, match="the run did not record its input file, so it cannot be checked whole"):
         merge(unknown, tmp_path / "unknown.parquet")
     assert merge(unknown, tmp_path / "unknown.parquet", partial=True)["status"] == "partial"
 
@@ -165,19 +165,21 @@ def test_a_finished_run_sums_up_what_it_holds_and_says_how_it_goes(model, object
 
     monkeypatch.setattr(module, "PROGRESS_SECONDS", 0.0)
     with caplog.at_level(logging.DEBUG, logger="strider"):
-        model.classify_many(objects | {"bad": "ValueError: a visit has no finite mjd"}, tmp_path / "out.parquet")
+        model.classify_many(objects | {"bad": "ValueError: a spectrum has no finite mjd"}, tmp_path / "out.parquet")
     messages = [record.getMessage() for record in caplog.records]
     assert messages[0] == "classifying on 1 worker"
-    assert messages[-2].startswith("4 done, 1 failed, after ") and messages[-1] == "finished"  # the counts once
+    assert messages[-2].startswith("3 classified, 1 failed, after ") and messages[-1] == "finished"  # the counts once
     assert any(message.startswith("sn_ia: ok in ") and "peak memory" in message for message in messages)
-    assert "bad: failed" in messages and any(message.startswith("1 done, 0 failed") for message in messages)
+    assert "bad: failed" in messages and any(message.startswith("1 classified, 0 failed") for message in messages)
     record = read_record(tmp_path / "out.parquet")
     found = record["summary"]
     assert found["objects"] == 4 and found["status"] == {"failed": 1, "ok": 3}
     assert found["seconds_per_object"]["max"] >= found["seconds_per_object"]["median"] > 0
     assert found["largest_memory_mb"] > 50 and found["cpu_seconds"] > 0
+    assert 0 < found["seconds_per_spectrum"]["median"] < found["seconds_per_object"]["max"]
+    assert found["largest_gpu_memory_mb"] is None  # on a CPU
+    assert caplog.records[-1].peak_memory_mb == found["largest_memory_mb"]  # for the line that ends a run
     assert record["started"] <= record["finished"]
-    assert sum(found["light_curve_check"].values()) == 3  # the failure has none
 
 
 def test_info_reports_a_stopped_run_from_its_parts(model, objects, tmp_path, monkeypatch, capsys):
@@ -188,7 +190,7 @@ def test_info_reports_a_stopped_run_from_its_parts(model, objects, tmp_path, mon
         model.classify_many(objects, tmp_path / "out.parquet", chunk=1)
     main(["info", str(tmp_path / "out.parquet.parts")])
     shown = capsys.readouterr().out
-    assert shown.startswith("Incomplete run of") and "Saved so far: 2 objects" in shown
+    assert shown.startswith("Incomplete run of") and "Saved so far: 2 transients" in shown
 
 
 def test_results_are_saved_at_least_every_few_minutes(model, objects, tmp_path, monkeypatch):
@@ -230,13 +232,6 @@ def test_a_disk_that_fails_to_flush_stops_the_run_and_a_platform_without_locks_r
         patch.setitem(sys.modules, "fcntl", None)
         with pytest.raises(ValueError, match="needs file locks, which this platform lacks"):
             runs._locked(tmp_path / "_lock")
-
-
-def test_transients_scored_together_have_no_time_of_their_own_in_the_summary(model, objects, tmp_path):
-    model.classify_many(objects, tmp_path / "out.parquet", batch=3)
-    found = read_record(tmp_path / "out.parquet")["summary"]
-    assert found["seconds_per_object"] == {"measured": 0, "total": None, "median": None, "p90": None, "max": None}
-    assert found["cpu_seconds"] is None and found["objects"] == 3
 
 
 def test_a_stop_with_workers_still_saves_the_results_already_finished(model, objects, tmp_path):

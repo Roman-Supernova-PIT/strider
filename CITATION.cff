@@ -2,7 +2,10 @@ cff-version: 1.2.0
 message: "If you use STRIDER, please cite the paper below and the software."
 title: "STRIDER"
 type: software
-abstract: "Transient classification and redshift inference from Roman prism spectra."
+abstract: >-
+  STRIDER classifies transients from their Nancy Grace Roman Space Telescope prism spectra. For each transient it
+  gives the probability of each of 15 classes, the redshift with its range, the peak date and the class confidence,
+  from a time-series network and a joint spectral fit of all the spectra.
 authors:
   - family-names: Dixon
     given-names: Mitchell
@@ -13,17 +16,18 @@ authors:
   - family-names: Anumba
     given-names: K.
     orcid: "https://orcid.org/0000-0001-8791-7273"
-version: "0.2.0"
-date-released: "2026-11-19"
+version: "0.4.0"
 repository-code: "https://github.com/Roman-Supernova-PIT/strider"
 url: "https://github.com/Roman-Supernova-PIT/strider"
 license: BSD-3-Clause
 keywords:
   - astronomy
+  - supernovae
   - transients
+  - classification
   - redshift
-  - spectroscopy
-  - Roman Space Telescope
+  - prism spectroscopy
+  - Nancy Grace Roman Space Telescope
 preferred-citation:
   type: article
   title: "STRIDER: Supernova Classification and Redshift Estimation from Roman Space Telescope Prism Spectra"

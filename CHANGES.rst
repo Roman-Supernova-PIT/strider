@@ -1,41 +1,21 @@
 Changes
 =======
 
-0.2.0 (2026-11-19)
-------------------
+0.4.0
+-----
 
-For runs of many transients, on a cluster or your own computer:
+STRIDER classifies transients from their Roman prism spectra, with the model ``strider-15class`` 3.0.
 
-- A run written to parquet saves as it goes and, if it stops, carries on with ``--resume``.
-- ``--job K/N`` splits a run into jobs, and ``strider merge`` joins their results.
-- ``strider info`` describes this install, or the run behind a results file: its model, settings, input, time and
-  memory.
-- Each results row says how its transient was run: ``status``, ``warning_codes``, the spectra used, and its time, CPU
-  time and memory.
-- ``--max-spectra N`` uses only the first N spectra of each transient, which bounds the time one with many takes.
-- A table of spectra is read one transient at a time, so its size does not matter. It can keep its own column names
-  (``--columns``), give wavelengths in nm or microns and flux per unit frequency, and have one row per visit or per
-  pixel.
-- ``--only`` classifies chosen transients. ``--save-transient`` saves one with its settings and result, and ``strider
-  rerun`` classifies it again to check it.
-
-Results:
-
-- The brightness comparison searches peak dates about 2.5 times faster by default. The results are close to 0.1's but
-  not the same: a transient near a level of match strength can get the other level. ``--full-scan`` uses 0.1's scan.
-- Each result checks the light curve's errors against its scatter (``light_curve_check``).
-  ``--light-curve-errors correct`` scales them up.
-
-What you see:
-
-- Figures need nothing extra: ``pip install .`` installs matplotlib and cmasher.
-- ``print(result)`` gives the result's report, also ``result.report()``; ``result.card()`` still works.
-- In a terminal, ``strider classify`` shows how far it has got on one line, with the time left, and each report in
-  colour.
-- A new figure: the result in a box at the top, the spectra over their spread, the best match's model spectrum and
-  light curves, and open circles for faint brightness points.
-
-0.1.0 (2026-11-13)
-------------------
-
-The first public release, with the model ``strider-15class`` 1.0.
+- It reads a transient's spectra with a time-series network and a joint spectral fit, which give three scores: the
+  network score, the shape score and the light-curve score. It combines them with calibrated weights and a prior on
+  class and redshift.
+- It gives the probability of each of 15 classes, the redshift with its range, the peak date and the class
+  confidence, with any warnings and notes. The full report adds each spectrum's phase, the SN Ia stretch and colour,
+  the host's dust reddening (experimental), the closest known supernovae and the match quality.
+- It reads CSV, ECSV and Parquet files, pandas and astropy tables, and arrays. A host redshift, a
+  redshift range, a peak date or a set of classes can be added as priors.
+- It can use only some of a transient's spectra: by date, by S/N or by number.
+- It classifies one transient or many, on CPUs or a GPU. A long run saves as it goes, can resume, and can be split
+  into jobs.
+- It writes the results as Parquet, CSV or JSON, with a figure for each transient and, on request, probability maps
+  and redshift curves.

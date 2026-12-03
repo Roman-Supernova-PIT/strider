@@ -1,8 +1,13 @@
-"""Loading a trained STRIDER model and classifying with it."""
+"""Load a trained model and classify transients with it.
+
+`Model.classify` rebins the spectra (`strider.preprocess`), scores them with the joint spectral fit and the
+time-series network, combines the scores (`strider.posterior`) and adds the derived outputs (`strider.derived`).
+`Model.classify_many` runs a batch, writing results as it goes. See docs/how_it_works.rst.
+"""
 
 import contextlib
+import functools
 import hashlib
-import itertools
 import logging
 import multiprocessing
 import numbers
@@ -15,25 +20,29 @@ import time
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
 from . import posterior, registry
 from .io import (
+    FLAGS,
+    TRAINING_RANGE_WARNING,
     WARNING_CODES,
     Classification,
-    EvidenceMapsFile,
+    ProbabilityMapsFile,
     RedshiftCurvesFile,
     ResultsFile,
     Transient,
-    Visit,
+    Spectrum,
+    _input_positions,
     _Outcome,
+    accumulation,
     input_fingerprint,
 )
-from .package import read_package
-from .preprocess import Prepared, measured_error_scale, network_inputs, prepare
+from .package import read_package, training_starts
+from .preprocess import Rows, network_rows, rows
 from .runs import checked_job, in_job, run_record
 
 __all__ = ["Model", "load_model"]
@@ -43,62 +52,111 @@ LOG = logging.getLogger("strider")  # a batch's progress: about once a minute, a
 PROGRESS_SECONDS = 60.0
 SAVE_SECONDS = 300.0  # a batch's results are written at least this often, as well as every `chunk` objects
 TICK_SECONDS = 30.0  # with workers, how long the batch waits for a result before it checks what is due
+TRAINING_MARGIN = 1e-3  # the main redshift is below a class's training range when this far below its first one
+JD_START = 2400000.0  # a peak date from here on is a JD, not an MJD
+PEAK_DATE_REACH = 365.0  # days: a peak date further than this from every spectrum is refused, as a JD for an MJD
+LOW_COVERAGE_ROWS = 68  # bins of 70: spectra filling fewer, by their median, cover too little (1% of simulations)
 
 
 class Model:
     """A trained STRIDER model. Create one with `load_model`.
+
+    Its parts are built when first used. The released model then needs about 4-5 GB of memory (up to 9 GB for a
+    transient with over 100 spectra), so load one model per process.
 
     Attributes
     ----------
     name : str
         The model's name and version, as ``<name>-<version>``.
     fingerprint : str
-        A code that identifies the model: its network, brightness comparison, priors and settings. ``files_sha256``
-        identifies every file of its package.
+        A code that identifies the model's files and settings.
     classes : list of str
         The classes it tells apart.
     redshift_grid : numpy.ndarray
-        The redshift at the centre of each redshift cell.
-    weak_source_below : float or None
-        The source probability below which a result is flagged ``weak_source``. None if the model has no source
-        probability.
-    package
-        The model package it was loaded from.
+        The redshifts it gives probabilities at, one per redshift cell.
+    device : str
+        ``cpu``, ``cuda`` or ``mps`` (a Mac's GPU), or one with its index, such as ``cuda:1``.
     """
 
-    def __init__(self, package, network, device="cpu", scan="fast"):
-        from .brightness import BrightnessTerm
+    def __init__(self, package, device="cpu"):
+        from .timeseries import _series_network
 
-        self.package, self.network, self.device = package, network, device
-        info = package.info
+        self.package, self.device = package, str(device)
+        info, config = package.info, package.config
         self.name, self.fingerprint = f"{info['name']}-{info['version']}", info["fingerprint"]
         self.files_sha256 = package.files_sha256
         self.classes = list(info["classes"])
+        self.groups = posterior.class_groups(self.classes)
         self.redshift_grid = package.redshift_grid.astype(np.float64)
         self.widths = posterior.cell_widths(package.redshift_grid)
         self.measure = info["redshift_grid"]["prior_measure"]
         self.prior = posterior.prior_change(package.priors, self.classes, self.redshift_grid, self.widths)
-        # the fusion gives probability only to cells with training transients, so only they are scored
-        tables = package.brightness
-        self.brightness = BrightnessTerm(
-            tables, self.redshift_grid, scored=np.isfinite(self.prior["training"]), scan=scan
-        )
-        self.profile = tables["profile_wavelength"], tables["profile_sigma"]
-        fusion = package.config["fusion"]
-        self.fusion = fusion["spectrum_weight"], fusion["brightness_weight"]
-        self.match_levels = package.config["match_strength"]
-        self.calibration = package.calibration if package.calibration["status"] == "fitted" else None
-        self.weak_source_below = (
-            None if self.calibration is None else self.calibration["source_probability"]["weak_source_below"]
-        )
+        fusion = config["fusion"]
+        self.weights = fusion["fit_weight"], fusion["time_series_weight"]
+        self.fit_settings = fusion["free_brightness_ratio"], fusion["exposure_scale"], fusion["class_floor"]
+        self.levels = config["class_confidence"]
+        series = package.time_series
+        # each class's lowest training redshift: the networks' first grid redshift with training transients
+        starts = training_starts(series["priors"])
+        self.training_start = np.where(starts >= 0, self.redshift_grid[np.maximum(starts, 0)], np.nan)
+        self.series_profile = series["profile"]
+        for state in series["states"]:  # a network for other classes or redshifts is refused at load, not first use
+            _series_network(state, self._trained)
 
     @property
-    def scan(self) -> str:
-        """How the brightness comparison searches peak dates, ``fast`` or ``full``."""
-        return self.brightness.scan
+    def _trained(self):
+        return np.isfinite(self.prior["training"])
+
+    @functools.cached_property
+    def time_series(self):
+        """The time-series network with its template similarity, built when first used, so that a process that only
+        hands transients to workers does not hold it."""
+        from .comparison import TemplateComparison
+        from .timeseries import TimeSeries
+
+        comparison, series = self.package.comparison, self.package.time_series
+        comparison = TemplateComparison(
+            comparison["state"], comparison["templates"], self.package.redshift_grid, self._trained, self.device
+        )
+        return TimeSeries(series["states"], series["priors"], comparison, self.device)
+
+    @functools.cached_property
+    def joint_fit(self):
+        """The joint spectral fit, built when first used."""
+        from .spectral_fit import JointFit
+
+        fit = self.package.fit
+        return JointFit(
+            fit["templates"],
+            fit["light_curves"],
+            fit["errors"],
+            fit["profile"],
+            self.package.redshift_grid,
+            self._trained,
+            self.device,
+        )
+
+    @functools.cached_property
+    def derived(self):
+        """The derived outputs, built when first used."""
+        from .derived import Derived
+
+        fit, derived, config = self.package.fit, self.package.derived, self.package.config
+        return Derived(
+            self.joint_fit,
+            self.classes,
+            fit["light_curves"],
+            fit["errors"],
+            config["fusion"],
+            config["derived"],
+            derived["sn_ia_templates"],
+            derived["colour_law"],
+            names=derived["names"],
+            reference=derived["reference"],
+        )
 
     @classmethod
-    def from_package(cls, path: str | os.PathLike, device: str = "cpu", scan: str = "fast") -> "Model":
+    def from_package(cls, path: str | os.PathLike, device: str = "cpu", threads: int | None = None) -> "Model":
         """Load a model from a model package.
 
         Parameters
@@ -106,30 +164,26 @@ class Model:
         path : str or path-like
             The package file (``.tar.gz``) or its unpacked directory.
         device : str
-            The PyTorch device to run on, ``cpu`` or ``cuda``. MPS does not work, as it has no float64.
-        scan : str
-            How the brightness comparison searches peak dates: ``fast`` (the default) or ``full``, which starts 4
-            times finer and is slower.
+            ``cpu``, ``cuda`` or ``mps`` (a Mac's GPU), or one with its index, such as ``cuda:1``.
+        threads : int, optional
+            How many CPU threads PyTorch uses in this process; by default PyTorch's choice.
 
         Returns
         -------
         strider.Model
         """
-        if str(device).startswith("mps"):
-            raise ValueError("MPS has no float64, which STRIDER needs; use device='cpu' or 'cuda'")
-        from .brightness import SCANS
-        from .network import Network
+        import torch
 
-        if scan not in SCANS:
-            raise ValueError(f"scan must be one of {sorted(SCANS)}, not {scan!r}")
+        from .spectral_fit import _device
 
+        _device(device)  # a device the joint spectral fit cannot run on is refused here, not by each transient
+        if threads is not None:
+            if not (isinstance(threads, numbers.Integral) and not isinstance(threads, bool) and threads >= 1):
+                raise ValueError(f"threads must be a whole number of at least 1, not {threads!r}")
+            torch.set_num_threads(int(threads))
         package = read_package(path)
         try:
-            network = Network(package.config, package.spectral_model, wavelength_grid=package.wavelength_grid)
-            network.load_weights(package.weights)
-            network.to(device).eval()
-            network.cache_references()
-            return cls(package, network, device, scan)
+            return cls(package, device)
         except ValueError as error:
             raise ValueError(f"model package {package.path}: {error}") from None
 
@@ -148,70 +202,84 @@ class Model:
         redshift_range: tuple[float, float] | None = None,
         redshift_prior: np.ndarray | None = None,
         host_redshift_outlier: float | None = None,
-        error_scale: float | str = 1.0,
-        light_curve_errors: str = "check",
         max_spectra: int | None = None,
+        peak_mjd: float | None = None,
+        peak_mjd_error: float | None = None,
+        peak_mjd_wrong: float | None = None,
     ) -> Classification:
         """Classify one transient and estimate its redshift.
 
         Parameters
         ----------
         data : strider.Transient, table, or sequence of numpy.ndarray
-            The transient: a `strider.Transient`; a table with one row per pixel (`strider.Transient.from_table`);
-            or the wavelength of each visit, in Å, with ``flux``, ``error`` and ``mjd``. If all visits share one
-            wavelength grid, it can be that one array.
+            A `strider.Transient`, a table with one row per pixel (`strider.Transient.from_table`), or each spectrum's
+            wavelength in Å (one array if all spectra share it) with ``flux``, ``error`` and ``mjd``.
         flux, error : sequence of numpy.ndarray, optional
-            One array per visit: the flux per unit wavelength (f_λ), in any units, and its 1σ error in the same units.
+            Each spectrum's flux per unit wavelength (f_λ), in any units shared by all spectra, and its 1σ error.
         mjd : sequence of float, optional
-            The MJD of each visit, in days.
+            Each spectrum's date, as an MJD.
         mask : sequence of numpy.ndarray or None, optional
-            One array per visit, True for pixels to ignore. None uses every pixel.
+            Each spectrum's pixels to ignore, True where ignored.
         host_redshift, host_redshift_error : float, optional
-            A redshift prior from the host galaxy: its spectroscopic or photometric redshift and 1σ error. Give both or
-            neither. They override any stored with the transient.
+            The host galaxy's redshift and its 1σ error, as a prior; they override any the transient holds.
         classes : sequence of str, optional
-            The only classes the transient can be. The probabilities are shared among them.
+            The only classes allowed.
         class_prior : mapping of str to float, optional
-            How common each class is, before the data, in place of the model's survey prior. Give a value for every
-            class allowed; they need not sum to 1.
+            How common each class allowed is, in place of the survey prior's mix; each class keeps its redshift
+            distribution. The values need not sum to 1.
         redshift_range : tuple of float, optional
-            The lowest and highest redshift the transient can have.
+            The lowest and highest redshift allowed.
         redshift_prior : numpy.ndarray, optional
-            A probability density for the redshift at each point of `redshift_grid`, such as a photometric
-            redshift's P(z), used as given.
+            A probability density at each redshift of `redshift_grid`, such as a photometric P(z), used as given.
         host_redshift_outlier : float, optional
-            The chance that the host redshift is wrong, such as a wrong host galaxy or a failed photometric redshift:
-            that share of its weight is spread over every redshift, so strong data can overrule a wrong host. The
-            default is 0.05; use about 0.03 for a spectroscopic host redshift.
-        error_scale : float or "auto"
-            A factor, from 0.001 to 1000, to multiply every visit's errors by, for errors that understate the noise.
-            ``"auto"`` measures it from the visits kept, never below 1 (`strider.preprocess.measured_error_scale`).
-            The default, 1, uses the errors as given.
-        light_curve_errors : str
-            ``"check"`` (the default) checks whether the light curve's errors are too small for its scatter
-            (`strider.brightness.check_errors`) and records what it finds, changing nothing. ``"correct"`` also
-            scales the light curve's errors up by what the check finds. It cannot be ``"correct"`` with an
-            ``error_scale`` other than 1, as both would correct the same noise.
+            The chance that the host redshift is wrong, spread over every redshift; 0.05 by default.
         max_spectra : int, optional
-            Use only the first this many usable spectra in time order, which bounds the time a transient with many
-            takes. The later spectra are listed in ``dropped_visits``. By default all are used.
+            Use only the first this many usable spectra by date, to bound the time; the rest go to ``spectra_dropped``.
+        peak_mjd, peak_mjd_error : float, optional
+            A known peak date, in MJD, and its 1σ error in observer-frame days (3 if left out). For SN Ia it is the
+            B-band maximum. They override any the transient holds.
+        peak_mjd_wrong : float, optional
+            The chance that the peak date is wrong, spread over every date tried; 0.05 by default.
 
         Returns
         -------
         strider.Classification
         """
-        error_scale = _checked_error_scale(error_scale)
-        scale_brightness = _scaling_brightness(light_curve_errors, error_scale)
         max_spectra = _checked_max_spectra(max_spectra)
+        selection = positions = None
         if flux is None:
             transient = data if isinstance(data, Transient) else Transient.from_table(data)
-            data, flux, error, mjd, mask = _visit_columns(transient)
+            data, flux, error, mjd, mask = _spectrum_columns(transient)
+            selection, positions = transient.selection, _input_positions(transient)
             if host_redshift is None and host_redshift_error is None:
                 host_redshift, host_redshift_error = transient.host_redshift, transient.host_redshift_error
+            if peak_mjd is None and peak_mjd_error is None:
+                peak_mjd, peak_mjd_error = (getattr(transient, name, None) for name in ("peak_mjd", "peak_mjd_error"))
+        peak = _peak_prior(peak_mjd, peak_mjd_error, peak_mjd_wrong)
         host = _host(host_redshift, host_redshift_error, self.redshift_grid)
         priors = self._priors(classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier)
-        prepared, scale, kept, reasons = self._limited(data, flux, error, mjd, mask, error_scale, max_spectra)
-        return self._result(self._evaluate(prepared, scale_brightness), prepared, host, priors, scale, kept, reasons)
+        found, kept, reasons = self._limited(data, flux, error, mjd, mask, max_spectra)
+        if peak is not None and np.min(np.abs(found.mjd - peak[0])) > PEAK_DATE_REACH:
+            raise ValueError(
+                f"peak_mjd {peak[0]:g} is more than {PEAK_DATE_REACH:g} days from every spectrum (MJD "
+                f"{found.mjd.min():.1f} to {found.mjd.max():.1f}); give it as an MJD, or leave it out"
+            )
+        result = self._result(self._evaluate(found, peak_prior=peak), found, host, priors, kept, reasons, peak)
+        result.selection = selection
+        if positions is not None:  # chosen from more spectra (`strider.select`)
+            _in_input(result, positions)
+        allowed = None if classes is None else [classes] if isinstance(classes, str) else list(classes)
+        given = {
+            "classes": allowed,
+            "redshift_range": None
+            if redshift_range is None
+            else tuple(float(end) if np.isfinite(end) else None for end in redshift_range),
+            "host_redshift": host,
+            "peak_mjd": peak and peak[:2],
+            "max_spectra": max_spectra,
+        }
+        result.given = {name: value for name, value in given.items() if value is not None}
+        return result
 
     def classify_first(
         self,
@@ -229,32 +297,28 @@ class Model:
         redshift_range: tuple[float, float] | None = None,
         redshift_prior: np.ndarray | None = None,
         host_redshift_outlier: float | None = None,
-        error_scale: float | str = 1.0,
-        light_curve_errors: str = "check",
+        peak_mjd: float | None = None,
+        peak_mjd_error: float | None = None,
+        peak_mjd_wrong: float | None = None,
     ) -> dict[int, Classification]:
-        """Classify the first spectra in time order, for each number of spectra in ``steps``: how the result builds up
-        as the spectra arrive. Only spectra STRIDER can use count, so a spectrum it leaves out is skipped. Each number
-        of spectra is one `classify`.
+        """Classify the first usable spectra by date, one `classify` for each number in ``steps``: how the result
+        builds up as the spectra arrive.
 
         Parameters
         ----------
         data, flux, error, mjd, mask
             The transient, as `classify` takes it.
-        steps : sequence of int, optional
-            The numbers of spectra, in increasing order, such as ``range(3, 9)``. By default 1, 2, 3, 5, 10 and 20
-            spectra, those fewer than all of them, then all; with more than 20, 2 is left out to keep six.
+        steps : sequence of int or "all", optional
+            The numbers of spectra, increasing, such as ``range(3, 9)``, or ``"all"``. By default at most six of 1, 2,
+            3, 5, 10 and 20, then all.
         host_redshift, host_redshift_error, classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier
-            Your own priors, as `classify` takes them.
-        error_scale : float or "auto"
-            As `classify` takes it; ``"auto"`` is measured from the spectra each step uses.
-        light_curve_errors : str
-            As `classify` takes it.
+        peak_mjd, peak_mjd_error, peak_mjd_wrong
+            The priors, as `classify` takes them.
 
         Returns
         -------
         dict of int to strider.Classification
-            The result of the first spectra, by their number. Each result's ``visits_used`` gives the positions in
-            the input of the spectra it used.
+            Each result by its number of spectra; ``spectra_used`` gives their positions in the input.
         """
         priors = {
             "host_redshift": host_redshift,
@@ -264,8 +328,9 @@ class Model:
             "redshift_range": redshift_range,
             "redshift_prior": redshift_prior,
             "host_redshift_outlier": host_redshift_outlier,
-            "error_scale": _checked_error_scale(error_scale),
-            "light_curve_errors": light_curve_errors,
+            "peak_mjd": peak_mjd,
+            "peak_mjd_error": peak_mjd_error,
+            "peak_mjd_wrong": peak_mjd_wrong,
         }
         transient = _transient(data, flux, error, mjd, mask)
         if host_redshift is None and host_redshift_error is None:
@@ -273,14 +338,18 @@ class Model:
         else:
             _host(host_redshift, host_redshift_error, self.redshift_grid)
         self._priors(classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier)
-        order = self._scaled(*_visit_columns(transient), priors["error_scale"])[0].visits.tolist()
+        _peak_prior(peak_mjd, peak_mjd_error, peak_mjd_wrong)
+        order = rows(*_spectrum_columns(transient)).used.tolist()
+        positions = _input_positions(transient) or range(len(transient.spectra))
         results = {}
         for k in _steps(steps, len(order)):
             if k == len(order):
                 results[k] = self.classify(transient, **priors)
                 continue
-            results[k] = self.classify(replace(transient, visits=[transient.visits[i] for i in order[:k]]), **priors)
-            results[k].visits_used = [order[i] for i in results[k].visits_used]  # their positions in the input
+            first = replace(transient, spectra=[transient.spectra[i] for i in order[:k]], selection=None)
+            results[k] = self.classify(first, **priors)
+            results[k].selection = transient.selection
+            _in_input(results[k], [positions[i] for i in order[:k]])
         return results
 
     def plot_accumulation(
@@ -295,7 +364,7 @@ class Model:
         path: str | os.PathLike | None = None,
         name: str | None = None,
         true_redshift: float | None = None,
-        rows: str = "binary",
+        true_peak_mjd: float | None = None,
         host_redshift: float | None = None,
         host_redshift_error: float | None = None,
         classes: Sequence[str] | None = None,
@@ -303,42 +372,34 @@ class Model:
         redshift_range: tuple[float, float] | None = None,
         redshift_prior: np.ndarray | None = None,
         host_redshift_outlier: float | None = None,
-        error_scale: float | str = 1.0,
-        light_curve_errors: str = "check",
+        peak_mjd: float | None = None,
+        peak_mjd_error: float | None = None,
+        peak_mjd_wrong: float | None = None,
     ):
-        """Draw how the result builds up as the spectra arrive (`classify_first`). Each column shows the first
-        spectra in time order: their combined spectrum and its S/N, the probability of each class at each redshift,
-        and the redshift posterior of SN Ia and of the other classes, with P(Ia) and the main redshift. Needs
-        matplotlib.
+        """Draw the result's figure with how it built up as the spectra arrived (`classify_first`). Needs matplotlib.
 
         Parameters
         ----------
         data, flux, error, mjd, mask
             The transient, as `classify` takes it.
         steps : sequence of int, optional
-            How many spectra each column uses, as `classify_first` takes them.
+            The numbers of spectra, as `classify_first` takes them; by default every number, one `classify` each.
         path : str or path-like, optional
             A file to save the figure to, such as ``arrival.png``.
         name : str, optional
             A title for the figure.
-        true_redshift : float, optional
-            A redshift to mark, such as a simulated transient's true one.
-        rows : str
-            ``"binary"`` gives two rows, SN Ia and the other classes summed; ``"all"`` gives a row for each class
-            allowed.
+        true_redshift, true_peak_mjd : float, optional
+            A simulated transient's true redshift and peak date (MJD), drawn as dashed lines.
         host_redshift, host_redshift_error, classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier
-            Your own priors, as `classify` takes them.
-        error_scale : float or "auto"
-            As `classify_first` takes it.
-        light_curve_errors : str
-            As `classify` takes it.
+        peak_mjd, peak_mjd_error, peak_mjd_wrong
+            The priors, as `classify` takes them.
 
         Returns
         -------
         matplotlib.figure.Figure
         """
-        if rows not in ("binary", "all"):
-            raise ValueError(f'rows must be "binary" or "all", not {rows!r}')
+        if true_peak_mjd is not None and not (isinstance(true_peak_mjd, numbers.Real) and np.isfinite(true_peak_mjd)):
+            raise ValueError(f"true_peak_mjd {true_peak_mjd!r} must be a finite number")
         if true_redshift is not None and not (
             isinstance(true_redshift, numbers.Real) and self.redshift_grid[0] <= true_redshift <= self.redshift_grid[-1]
         ):
@@ -346,7 +407,7 @@ class Model:
                 f"true_redshift {true_redshift!r} must be a number within the model's redshifts, "
                 f"{self.redshift_grid[0]:g} to {self.redshift_grid[-1]:g}"
             )
-        from .plot import accumulation, pyplot
+        from .plot import figure, pyplot
 
         pyplot()  # matplotlib is needed before the classifying starts
         priors = {
@@ -357,68 +418,45 @@ class Model:
             "redshift_range": redshift_range,
             "redshift_prior": redshift_prior,
             "host_redshift_outlier": host_redshift_outlier,
-            "error_scale": _checked_error_scale(error_scale),
-            "light_curve_errors": light_curve_errors,
+            "peak_mjd": peak_mjd,
+            "peak_mjd_error": peak_mjd_error,
+            "peak_mjd_wrong": peak_mjd_wrong,
         }
-        results = self.classify_first(data, flux, error, mjd, mask, steps=steps, **priors)
-        if rows == "all":
-            allowed = self._priors(classes, class_prior).get("classes", np.ones(len(self.classes), dtype=bool))
-            rows = [name for name, kept in zip(self.classes, allowed) if kept]
-        drawn = accumulation(results, rows, true_redshift, name)
+        results = self.classify_first(data, flux, error, mjd, mask, steps="all" if steps is None else steps, **priors)
+        drawn = figure(results[max(results)], name, results, true_redshift, true_peak_mjd)
         if path is not None:
             drawn.savefig(path, dpi=200, bbox_inches="tight")
         return drawn
 
-    def _prepare(self, data, flux, error, mjd, mask, error_scale=1.0):
-        if error_scale != 1.0 and error is not None:
-            error = [np.asarray(part, dtype=np.float64) * error_scale for part in error]
-        settings, grid = self.package.preprocessing, self.package.wavelength_grid
-        return prepare(
-            data, flux, error, mjd, mask, settings=settings, grid=grid, error_scale=error_scale, profile=self.profile
-        )
-
-    def _scaled(self, data, flux, error, mjd, mask, error_scale):
-        """The prepared visits and the factor their errors were multiplied by: ``error_scale``, or, if it is
-        ``"auto"``, measured from the visits `prepare` keeps (which visits it keeps does not depend on the factor)."""
-        if error_scale != "auto":
-            return self._prepare(data, flux, error, mjd, mask, error_scale), error_scale
-        prepared = self._prepare(data, flux, error, mjd, mask)
-        kept = prepared.visits.tolist()
-
-        def used(values):
-            return None if values is None else [values[index] for index in kept]
-
-        shared = len(data) and np.ndim(next(iter(data))) == 0  # one wavelength array for every visit
-        scale = measured_error_scale(data if shared else used(data), used(flux), used(error), used(mask))
-        if scale == 1.0:
-            return prepared, scale
-        return self._prepare(data, flux, error, mjd, mask, scale), scale
-
-    def _limited(self, data, flux, error, mjd, mask, error_scale, max_spectra):
-        """The prepared visits (`_scaled`) and the factor their errors were multiplied by; with ``max_spectra``, of
-        only the first that many usable visits in time order, with their positions in the input (None if every usable
-        visit is kept) and the reasons the other visits are left out."""
-        prepared, scale = self._scaled(data, flux, error, mjd, mask, error_scale)
-        if max_spectra is None or len(prepared.visits) <= max_spectra:
-            return prepared, scale, None, {}
-        kept, later = prepared.visits[:max_spectra].tolist(), prepared.visits[max_spectra:].tolist()
+    def _limited(self, data, flux, error, mjd, mask, max_spectra):
+        """The binned spectra, only the first ``max_spectra`` usable by date, their input positions (None if all are
+        kept) and why the others are left out."""
+        found = rows(data, flux, error, mjd, mask)
+        if max_spectra is None or len(found.used) <= max_spectra:
+            return found, None, {}
+        kept, later = found.used[:max_spectra].tolist(), found.used[max_spectra:].tolist()
 
         def chosen(values):
             return None if values is None else [values[i] for i in kept]
 
-        shared = len(data) and np.ndim(next(iter(data))) == 0  # one wavelength array for every visit
-        subset = (data if shared else chosen(data), chosen(flux), chosen(error), chosen(list(mjd)), chosen(mask))
-        reasons = prepared.dropped | {i: f"after the first {max_spectra} spectra (max_spectra)" for i in later}
-        return *self._scaled(*subset, error_scale), kept, reasons
+        shared = len(data) and np.ndim(next(iter(data))) == 0  # one wavelength array for every spectrum
+        subset = (
+            data if shared else chosen(data),
+            chosen(flux),
+            chosen(error),
+            chosen(list(np.atleast_1d(mjd))),
+            chosen(mask),
+        )
+        reasons = found.dropped | {i: f"after the first {max_spectra} spectra (--max-spectra)" for i in later}
+        return rows(*subset), kept, reasons
 
-    def _result(self, output, prepared, host, priors, error_scale, kept=None, reasons=None):
-        result = self._summarise(output, prepared, host, priors)
-        result.error_scale = float(error_scale)
-        if kept is not None:  # a subset of the visits (max_spectra): positions in the input
-            result.visits_used = [kept[i] for i in result.visits_used]
-            moved = {kept[i]: reason for i, reason in result.dropped_visits.items()}
-            result.dropped_visits = dict(sorted((reasons | moved).items()))
-        result._source = (self, prepared, output)  # what result.plot() draws
+    def _result(self, output, found, host, priors, kept=None, reasons=None, peak_prior=None):
+        result = self._summarise(output, found, host, priors, peak_prior)
+        if kept is not None:  # a subset of the spectra (max_spectra): positions in the input
+            result.spectra_used = [kept[i] for i in result.spectra_used]
+            moved = {kept[i]: reason for i, reason in result.spectra_dropped.items()}
+            result.spectra_dropped = dict(sorted((reasons | moved).items()))
+        result._source = (self, found, output)  # what result.plot() draws
         return result
 
     def classify_many(
@@ -428,85 +466,63 @@ class Model:
         chunk: int = 100,
         plots: str | os.PathLike | None = None,
         *,
-        evidence_maps: str | os.PathLike | None = None,
+        probability_maps: str | os.PathLike | None = None,
         redshift_curves: str | os.PathLike | None = None,
         workers: int = 1,
-        batch: int | None = None,
         classes: Sequence[str] | None = None,
         class_prior: Mapping[str, float] | None = None,
         redshift_range: tuple[float, float] | None = None,
         redshift_prior: np.ndarray | None = None,
         host_redshift_outlier: float | None = None,
-        error_scale: float | str = 1.0,
         keep: bool = True,
         job: tuple[int, int] | str | None = None,
         resume: bool = False,
         source: Mapping | None = None,
-        light_curve_errors: str = "check",
         max_spectra: int | None = None,
+        peak_mjd: float | None = None,
+        peak_mjd_error: float | None = None,
+        peak_mjd_wrong: float | None = None,
+        accumulate: bool = False,
     ) -> dict[str, Classification | str]:
-        """Classify many transients, and optionally write the results to a file.
+        """Classify many transients, optionally writing the results as the batch goes. docs/running_at_scale.rst
+        explains runs, jobs and workers.
 
         Parameters
         ----------
         objects : mapping of str to strider.Transient, or iterable of (str, strider.Transient or str)
-            The transients by object id, as `strider.io.read_spectra` returns them, or as pairs of object id and
-            transient, as `strider.io.iter_spectra` gives them one at a time; a reason in place of a transient is
-            that object's failure. Each id must be distinct.
+            The transients by distinct object id, as `strider.io.read_spectra` or `strider.io.iter_spectra` give
+            them; a reason in place of a transient is that object's failure.
         output : str or path-like, optional
-            The file to write the results to, ending in ``.parquet``, ``.csv`` or ``.json``
-            (`strider.io.write_results`).
+            A ``.parquet``, ``.csv`` or ``.json`` results file. A ``.parquet`` output is a run that can resume.
         chunk : int
-            How many objects to classify between writes to ``output``. With ``workers``, the results are also
-            written at least every 5 minutes or so, so that a run of slow objects keeps what it has done; with one
-            worker, as each object finishes once 5 minutes have passed since the last write.
+            Transients classified between writes; results are also written at least every 5 minutes.
         plots : str or path-like, optional
-            A folder to save each object's figure in, as ``<object id>.png`` (`strider.Classification.plot`).
-        evidence_maps, redshift_curves : str or path-like, optional
-            Files to write the evidence maps (`strider.io.EvidenceMapsFile`, HDF5) and the redshift posteriors
-            (`strider.io.RedshiftCurvesFile`, qp) to, written as the batch goes like ``output``.
+            A folder for each object's figure, ``<object id>.png``.
+        probability_maps, redshift_curves : str or path-like, optional
+            Files for the probability maps (HDF5) and the redshift posteriors (qp).
         workers : int
-            How many transients to classify at once, each in its own process on one CPU core. With several cores
-            this is the fastest way through a batch on a CPU. Each result is written as it finishes, so the files
-            can hold them in another order than the input; the dict returned keeps the input's order. In a script,
-            call it under ``if __name__ == "__main__":``.
-        batch : int, optional
-            How many transients the network scores together. On a GPU this is the fast way through a batch; the
-            default there is 8, and each transient in a batch needs about 1 GB of GPU memory. A batch that runs out
-            of GPU memory is split in half and tried again. The default on a CPU is 1. The results are the same as
-            one at a time, and on a GPU as on a CPU, up to float rounding. The brightness term runs on the CPU, one
-            transient at a time.
+            Transients classified at once, each in its own process on one CPU core with its own model (about 4-5 GB).
+            In a script, call it under ``if __name__ == "__main__":``.
         classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier : optional
-            Your own priors, as `classify` takes them, for every object.
-        error_scale : float or "auto"
-            As `classify` takes it, for every object; ``"auto"`` is measured for each object from its own spectra.
-        light_curve_errors : str
-            As `classify` takes it, for every object.
-        max_spectra : int, optional
-            As `classify` takes it, for every object: a limit on the time a transient with many spectra takes.
+            The priors, as `classify` takes them, for every object.
+        max_spectra, peak_mjd, peak_mjd_error, peak_mjd_wrong : optional
+            As `classify` takes them, for every object.
+        accumulate : bool
+            Also keep how each result built up (`classify_first`), at about one `classify` per spectrum used.
         keep : bool
-            Keep every result in the returned dict. For a large batch written to files, ``keep=False`` keeps only
-            the failures, so memory does not grow with the batch.
+            Keep every result in the returned dict; ``False`` keeps only the failures, so memory stays flat.
         job : tuple of int or str, optional
-            Classify only job k of n, given as (k, n) or ``"k/n"``: the objects whose id falls to job k
-            (`strider.runs.in_job`), so that n jobs can share one input; `strider.runs.merge` joins their results.
+            Classify only job k of n, as (k, n) or ``"k/n"`` (`strider.runs.in_job`).
         resume : bool
-            Carry on a ``.parquet`` run that stopped, from the parts it saved: the objects saved are skipped. It needs
-            the same input, model, settings and job; an object whose input changed stops it. With no run to carry
-            on, it starts one, so a job that may be requeued can always ask to resume.
+            Carry on a ``.parquet`` run that stopped, skipping the objects saved; with none, start one.
         source : mapping, optional
-            Where the objects came from, for the run's record (`strider.runs.run_record`): the input file's ``path``
-            and ``sha256``, and the ``columns``, ``wavelength_unit`` and ``flux_density`` it was read with.
+            The input file's ``path``, ``sha256``, ``columns``, ``wavelength_unit`` and ``flux_density``, for the
+            run's record.
 
         Returns
         -------
         dict
-            Each object's result, by object id, in the input's order. If an object cannot be classified, its entry is
-            the reason, as a string, and the batch carries on.
-
-        A batch that is stopped (Ctrl-C, or a scheduler's SIGTERM) first writes the transients done. A ``.parquet``
-        output is a run (`strider.runs`): its results are saved in ``<output>.parts`` as it goes and joined into
-        ``<output>`` only when every object is done, so a run that stops, or is killed, keeps them to resume.
+            Each object's result, or the reason it failed, by object id in the input's order.
         """
         priors = {
             "classes": classes,
@@ -516,44 +532,44 @@ class Model:
             "host_redshift_outlier": host_redshift_outlier,
         }
         self._priors(**priors)  # a mistake in them stops the batch before it starts
-        error_scale = _checked_error_scale(error_scale)
-        _scaling_brightness(light_curve_errors, error_scale)
+        _peak_prior(peak_mjd, peak_mjd_error, peak_mjd_wrong)
         max_spectra = _checked_max_spectra(max_spectra)
         if not (isinstance(workers, numbers.Integral) and workers >= 1):
             raise ValueError(f"workers must be a whole number of at least 1, not {workers!r}")
-        if workers > 1 and not str(self.device).startswith("cpu"):
+        if not (isinstance(chunk, numbers.Integral) and chunk >= 1):
+            raise ValueError(f"chunk must be a whole number of at least 1, not {chunk!r}")
+        if workers > 1 and not self.device.startswith("cpu"):
             raise ValueError("workers runs on CPU cores: load the model with device='cpu', or use workers=1")
-        if batch is None:
-            batch = 1 if str(self.device).startswith("cpu") else 8
-        if not (isinstance(batch, numbers.Integral) and batch >= 1):
-            raise ValueError(f"batch must be a whole number of at least 1, not {batch!r}")
-        workers, batch = int(workers), int(batch)  # a NumPy integer too, as plain numbers for the run's record
-        if workers > 1 and batch > 1:
-            raise ValueError("use workers on CPU cores or batch on a GPU, not both")
+        workers = int(workers)  # a NumPy integer too, as a plain number for the run's record
         if plots is not None:
             from .plot import pyplot
 
             pyplot()  # matplotlib is needed before the batch starts
             Path(plots).mkdir(parents=True, exist_ok=True)
-        chosen = [Path(p).resolve() for p in (output, evidence_maps, redshift_curves) if p is not None]
+        chosen = [Path(p).resolve() for p in (output, probability_maps, redshift_curves) if p is not None]
         if len(set(chosen)) < len(chosen):
-            raise ValueError("the results, evidence maps and redshift curves need different files")
-        if resume and (evidence_maps is not None or redshift_curves is not None):
-            raise ValueError("resume carries on the results only; leave out the evidence maps and redshift curves")
+            raise ValueError("the results, probability maps and redshift curves need different files")
+        if resume and (probability_maps is not None or redshift_curves is not None):
+            raise ValueError("resume continues the results only; leave out the probability maps and redshift curves")
         job = None if job is None else checked_job(job)
         options = {
-            "error_scale": error_scale,
-            "light_curve_errors": light_curve_errors,
             "max_spectra": max_spectra,
+            "peak_mjd": peak_mjd,
+            "peak_mjd_error": peak_mjd_error,
+            "peak_mjd_wrong": peak_mjd_wrong,
         }
-        record = run_record(self, priors, source=source, job=job, workers=workers, **options)
+        source = dict(source or {}) | {
+            key: value for key, value in options.items() if key != "max_spectra" and value is not None
+        }
+        options["accumulate"] = source["accumulate"] = bool(accumulate)
+        record = run_record(self, priors, source=source, job=job, workers=workers, max_spectra=max_spectra)
         results, writers, order = {}, [], []
         with contextlib.ExitStack() as files, _stop_on_sigterm():  # every file is finished, however the batch ends
             if output is not None:
                 writers.append(ResultsFile(output, self, record, resume))
                 # joined only if the batch ends without an error or a stop, with every object of the input done
                 files.push(lambda stopped, *_, writer=writers[0]: writer.close(complete=stopped is None, seen=order))
-            for kind, path in ((EvidenceMapsFile, evidence_maps), (RedshiftCurvesFile, redshift_curves)):
+            for kind, path in ((ProbabilityMapsFile, probability_maps), (RedshiftCurvesFile, redshift_curves)):
                 if path is not None:
                     writers.append(files.enter_context(contextlib.closing(kind(path, self))))
             pending = [{} for _ in writers]  # each file's transients not yet written to it
@@ -566,13 +582,15 @@ class Model:
                 progress, written = _Progress(workers), time.monotonic()
 
                 def take(key, outcome):
+                    for message in getattr(outcome, "warnings", ()):
+                        LOG.warning("%s: %s", key, message)
                     result = outcome.result
                     if keep or isinstance(result, str):
                         results[key] = result
                     for writer, waiting in zip(writers, pending):
                         waiting[key] = outcome if isinstance(writer, ResultsFile) else result
 
-                stream = self._each(pairs, priors, options, plots, workers, batch)
+                stream = self._each(pairs, priors, options, plots, workers)
                 try:
                     for key, outcome in stream:
                         if outcome is not None:  # else a pause while workers run: a time to write what is due
@@ -592,26 +610,19 @@ class Model:
                 _write(writers, pending)
         return {key: results[key] for key in order if key in results}
 
-    def _each(self, pairs, priors, options, plots, workers, batch=1):
-        """Each object's id and its outcome (`_for_batch`): here in order, ``batch`` at a time, or from ``workers``
-        processes as each finishes. A reason in place of a transient is its outcome as it is. ``options`` are the
-        ``error_scale``, ``light_curve_errors`` and ``max_spectra`` `classify` takes."""
-        if workers == 1 and batch == 1:
+    def _each(self, pairs, priors, options, plots, workers):
+        """Each object's id and outcome (`_for_batch`), in order or, with workers, as each finishes."""
+        if workers == 1:
             for key, transient in pairs:
                 yield key, self._for_batch(key, transient, priors, options, plots)
-            return
-        if workers == 1:
-            items = iter(pairs)
-            while group := list(itertools.islice(items, 4 * batch)):  # sorted by visits within each window
-                yield from self._together(group, priors, options, plots, batch)
             return
         pool = ProcessPoolExecutor(
             workers,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_start_worker,
-            initargs=(Path(self.package.path).resolve(), self.files_sha256, plots is not None, self.scan),
+            initargs=(Path(self.package.path).resolve(), self.files_sha256, plots is not None),
         )
-        running = {}  # jobs by future: twice as many as workers, so none waits and the input is read as needed
+        running = {}  # ids by future: up to twice as many as workers, so none waits and the input is read as needed
         try:  # a dead worker stops the batch with an error rather than leaving it waiting
             for key, transient in pairs:
                 if isinstance(transient, str):
@@ -633,74 +644,58 @@ class Model:
             raise
         pool.shutdown(wait=True)
 
-    def _together(self, group, priors, options, plots, batch):
-        """Each object's id and outcome, in order, for objects the network scores ``batch`` at a time, those with
-        similar numbers of visits together, as each batch is padded to its most visits. An object that cannot be
-        prepared, scored or summarised gets its reason, and the others carry on. What each object took is not
-        measured, as they are scored together."""
-        checked, ready, results, inputs = self._priors(**priors), [], {}, {}
-        scale_brightness = _scaling_brightness(options["light_curve_errors"], options["error_scale"])
-        for key, transient in group:
-            if isinstance(transient, str):
-                results[key] = transient
-                continue
-            try:
-                transient = transient if isinstance(transient, Transient) else Transient.from_table(transient)
-                inputs[key] = transient
-                host = _host(transient.host_redshift, transient.host_redshift_error, self.redshift_grid)
-                limited = self._limited(*_visit_columns(transient), options["error_scale"], options["max_spectra"])
-                ready.append((key, *limited, host))
-            except Exception as error:
-                results[key] = _reason(error)
-        ready.sort(key=lambda entry: len(entry[1].days))
-        try:
-            outputs = self._scored([entry[1] for entry in ready], batch, scale_brightness)
-        except Exception:
-            outputs = None
-        if outputs is None:  # outside the handler, so the failed attempt's memory is freed first
-            outputs = self._scored_each([entry[1] for entry in ready], scale_brightness)
-        for (key, prepared, scale, kept, reasons, host), output in zip(ready, outputs):
-            if isinstance(output, str):
-                results[key] = output
-                continue
-            try:
-                results[key] = self._result(output, prepared, host, checked, scale, kept, reasons)
-            except Exception as error:
-                results[key] = _reason(error)
-        for key, _ in group:
-            result = self._finished(key, results[key], plots)
-            yield key, _Outcome(result, *_input_facts(inputs.get(key), result), peak_memory_mb=_peak_memory_mb())
-
     def _for_batch(self, key, transient, priors, options, plots):
-        """One object's outcome in a batch: its result (`_finished`), or why it could not be classified, with what
-        preparing, scoring and summarising it took. A reason in place of a transient is its outcome as it is."""
+        """One object's outcome in a batch, with the time and memory it took and the warnings it gave."""
         if isinstance(transient, str):
             return _Outcome(transient)
+        self.joint_fit, self.time_series  # built outside the transient's try, so a failure to build stops the batch
+        _reset_gpu_peak(self.device)
         started, cpu = time.perf_counter(), time.process_time()
-        try:
-            transient = transient if isinstance(transient, Transient) else Transient.from_table(transient)
-            result = self.classify(transient, **priors, **options)
-        except Exception as error:
-            transient, result = transient if isinstance(transient, Transient) else None, _reason(error)
-        elapsed, cpu = time.perf_counter() - started, time.process_time() - cpu
-        result = self._finished(key, result, plots)
-        return _Outcome(result, *_input_facts(transient, result), elapsed, cpu, _peak_memory_mb())
+        with warnings.catch_warnings(record=True) as caught:  # logged by name in the main process, not printed here
+            warnings.simplefilter("always")
+            options = dict(options)
+            accumulate, steps = options.pop("accumulate", False), None
+            try:
+                transient = transient if isinstance(transient, Transient) else Transient.from_table(transient)
+                result = self.classify(transient, **priors, **options)
+            except Exception as error:
+                transient, result = transient if isinstance(transient, Transient) else None, _reason(error)
+            if accumulate and not isinstance(result, str):
+                steps = self._built_up(transient, result, priors, options)
+            elapsed, cpu = time.perf_counter() - started, time.process_time() - cpu
+            result = self._finished(result, plots, key, steps)
+        facts = _input_facts(transient, result)
+        memory = _peak_memory_mb(), _gpu_peak_memory_mb(self.device)
+        return _Logged(result, *facts, elapsed, cpu, *memory, [str(item.message) for item in caught])
 
-    def _finished(self, key, result, plots):
-        """A result in a batch, its figure saved first if ``plots`` is a folder, without the visits it holds."""
+    def _built_up(self, transient, result, priors, options):
+        """Classify the first 1, 2, ... spectra a result used and keep the build-up in its ``accumulation``; None,
+        with a warning, if that fails."""
+        peak = {name: options[name] for name in ("peak_mjd", "peak_mjd_error", "peak_mjd_wrong")}
+        try:
+            steps = self.classify_first(transient, steps=range(1, len(result.spectra_used) + 1), **priors, **peak)
+        except Exception as error:
+            warnings.warn(f"the build-up could not be computed ({_reason(error)})")
+            return None
+        result.accumulation = accumulation(steps)
+        return steps
+
+    def _finished(self, result, plots, key, steps=None):
+        """A batch result, its figure saved first if ``plots`` is a folder, without the spectra it holds."""
         if not isinstance(result, str):
             if plots is not None:
                 try:
-                    _save_figure(result, Path(plots), key)
+                    _save_figure(result, Path(plots), key, steps)
                 except Exception as error:
-                    warnings.warn(f"{key}: the figure could not be saved ({type(error).__name__}: {error})")
-            del result._source  # it holds the visits: too much to keep for a batch
+                    warnings.warn(f"the figure could not be saved ({type(error).__name__}: {error})")
+            del result._source  # it holds the spectra: too much to keep for a batch
         return result
 
     def _priors(
         self, classes=None, class_prior=None, redshift_range=None, redshift_prior=None, host_redshift_outlier=None
     ):
-        """The user's priors, checked, as `strider.posterior.summarise` takes them."""
+        """The user's priors, checked, as `strider.posterior.summarise` takes them; an open end of a redshift range
+        becomes the grid's."""
         found = {}
         allowed = np.ones(len(self.classes), dtype=bool)
         if classes is not None:
@@ -727,12 +722,19 @@ class Model:
             if not low < high:
                 raise ValueError(f"redshift_range {tuple(redshift_range)} must be (lowest, highest), lowest first")
             change = posterior.redshift_range_log_prior(self.redshift_grid, low, high)
-            found["redshift_bounds"] = (low, high)
             if not np.isfinite(change).any():
+                given = (
+                    f"{low:g} to {high:g}"
+                    if np.isfinite(low) and np.isfinite(high)
+                    else f"from {low:g} up"
+                    if np.isfinite(low)
+                    else f"up to {high:g}"
+                )
                 raise ValueError(
-                    f"redshift_range {tuple(redshift_range)} is outside the model's redshifts, "
+                    f"the redshift range {given} is outside the model's redshifts, "
                     f"{self.redshift_grid[0]:g} to {self.redshift_grid[-1]:g}"
                 )
+            found["redshift_bounds"] = (max(low, self.redshift_grid[0]), min(high, self.redshift_grid[-1]))
         if redshift_prior is not None:
             density = np.asarray(redshift_prior, dtype=np.float64)
             if density.shape != self.redshift_grid.shape or not (
@@ -751,155 +753,148 @@ class Model:
             found["host_outlier"] = float(host_redshift_outlier)
         return found
 
-    def _scored(self, prepared, batch, scale_brightness=False):
-        """`_evaluate_many` ``batch`` objects at a time. A batch that runs out of GPU memory is halved and tried again,
-        down to one object, and the smaller size kept for the rest."""
+    def _evaluate(self, found: Rows, factor: float | None = None, peak_prior=None) -> dict:
+        """The two parts' scores of the binned spectra: ``fit`` (`strider.spectral_fit.FitResult`) and ``time_series``
+        (classes, z), the latter reading the flux divided by ``factor`` (by default the transient's level). A part
+        that fails is None, with its reason; if both fail, the transient fails."""
         import torch
 
-        out_of_memory = (torch.cuda.OutOfMemoryError, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))
-        outputs = []
-        while len(outputs) < len(prepared):
-            part = prepared[len(outputs) : len(outputs) + batch]
-            try:
-                outputs += self._evaluate_many(part, scale_brightness)
-                continue
-            except out_of_memory:
-                if len(part) == 1:
-                    raise
-            # outside the handler, whose traceback holds the failed attempt's tensors, so they are freed first
-            torch.cuda.empty_cache()
-            batch = len(part) // 2
-            warnings.warn(f"out of GPU memory scoring {len(part)} transients together; trying {batch}")
-        return outputs
-
-    def _scored_each(self, prepared, scale_brightness=False):
-        """`_scored` one object at a time, an object that fails getting the reason, as a string, in its place."""
-        outputs = []
-        for one in prepared:
-            try:
-                outputs += self._scored([one], 1, scale_brightness)
-            except Exception as error:
-                outputs.append(_reason(error))
-        return outputs
-
-    def _evaluate(self, prepared: Prepared, scale_brightness: bool = False) -> dict[str, np.ndarray]:
-        """The network's outputs for prepared visits (`strider.network.Network.forward`), as numpy arrays, and the
-        brightness term, ``brightness``, with its best peak dates, ``peak_date``."""
-        return self._evaluate_many([prepared], scale_brightness)[0]
-
-    def _evaluate_many(self, prepared: list[Prepared], scale_brightness: bool = False) -> list[dict[str, np.ndarray]]:
-        """`_evaluate` for several objects: the network scores them together (`strider.network.Network.forward_many`),
-        and the brightness term each on its own."""
-        import torch
-
-        with torch.inference_mode(), _exact_float32(self.device):
-            output = self.network.forward_many([network_inputs(p, self.device) for p in prepared])
-        output = {key: value.cpu().numpy() for key, value in output.items()}
-        return [
-            {key: value[n] for key, value in output.items()} | self._brightness(one, scale_brightness)
-            for n, one in enumerate(prepared)
-        ]
-
-    def _brightness(self, prepared, scale_brightness=False):
-        """The brightness term (classes, z) of one transient from each visit's band fluxes, and its best peak dates
-        (classes, template redshifts); 0 on the cells it scores, no dates, and ``brightness_failed`` with the reason,
-        if it cannot be computed, which leaves the spectrum alone. With ``scale_brightness``, the band errors are
-        first multiplied by the scale `strider.brightness.check_errors` measures; the check is kept either way."""
-        import torch
-
-        from .brightness import ErrorCheck, check_errors
-
-        days, band, flux, error = prepared.band_rows()
+        output = {"fit": None, "fit_failure": None, "time_series": None, "time_series_failure": None}
+        joint_fit, time_series = self.joint_fit, self.time_series  # a part that cannot be built is the model's error
         try:
-            check, trouble = check_errors(days, band, flux, error), None
-        except (
-            np.linalg.LinAlgError,
-            ValueError,
-        ) as failure:  # the check fails: the term goes on with the errors as given
-            check, trouble = ErrorCheck(1.0, np.nan, np.nan, 0), _reason(failure)
-        errors = {
-            "light_curve_check": check,
-            "light_curve_error_scale": check.scale if scale_brightness else 1.0,
-            "light_curve_check_failure": trouble,
-        }
+            with _exact_float32(self.device):
+                output["fit"] = joint_fit.fit(found.mjd, found.flux, found.error, peak_prior)
+        except ValueError as error:
+            output["fit_failure"] = _reason(error)
         try:
-            score = self.brightness.score(days, band, flux, error * errors["light_curve_error_scale"], prepared.seed)
-        except (torch.linalg.LinAlgError, np.linalg.LinAlgError) as failure:
-            warnings.warn(f"the brightness term could not be computed ({failure}); the result uses the spectrum alone")
-            dates = np.full((len(self.classes), len(self.brightness.redshifts)), np.nan)
-            zero = np.where(self.brightness.scored, 0.0, -np.inf)
-            return errors | {
-                "brightness": zero,
-                "peak_date": dates,
-                "brightness_failed": True,
-                "brightness_failure": _reason(failure),
-            }
-        return errors | {
-            "brightness": score.log_ratio,
-            "peak_date": score.peak_date[..., 0],
-            "brightness_failed": False,
-            "brightness_failure": None,
-        }
-
-    def _summarise(self, output, prepared, host=None, priors=None) -> Classification:
-        """The result for one object from its scores (`_evaluate`), with an optional host redshift and its error, and
-        the user's priors (`_priors`)."""
-        spectrum = np.where(output["support"], output["coadd_term"], posterior.UNSUPPORTED)
-        spectrum = posterior.log_posterior(spectrum, self.widths, self.measure)
-        scores = spectrum, output["brightness"], self.prior["training"], *self.fusion
-        matched = posterior.match(*scores, self.redshift_grid, self.match_levels)
-        found = posterior.summarise(
-            posterior.fuse(*scores),
-            float(output["source_logit"]),
-            self.redshift_grid,
-            self.widths,
-            self.measure,
-            self.prior,
-            self.calibration,
-            host,
-            **(priors or {}),
+            flux, error = network_rows(found, self.series_profile, factor)
+            with torch.inference_mode(), _exact_float32(self.device):
+                output["time_series"] = time_series.score(found.mjd, flux, error)
+        except ValueError as error:  # a transient without a flux level too (`strider.preprocess.NoLevelError`)
+            output["time_series_failure"] = _reason(error)
+        if output["fit"] is None and output["time_series"] is None:
+            raise ValueError(
+                f"neither part could be used: the joint spectral fit ({output['fit_failure']}) "
+                f"nor the time-series network ({output['time_series_failure']})"
+            )
+        parts = (
+            ("fit", "joint spectral fit", "time-series network"),
+            ("time_series", "time-series network", "joint spectral fit"),
         )
-        probabilities = dict(zip(self.classes, found["class_probabilities"].tolist()))
-        flags = found["flags"] | {"brightness_failed": bool(output["brightness_failed"])}
-        codes = matched["warning_codes"] + [code for code in WARNING_CODES if flags.get(code)]
+        for key, part, other in parts:
+            if output[f"{key}_failure"] is not None:
+                warnings.warn(
+                    f"the {part} could not be used ({output[f'{key}_failure']}); the result uses the {other} alone"
+                )
+        return output
+
+    def _summarise(self, output, found, host=None, priors=None, peak_prior=None) -> Classification:
+        """The result from the scores (`_evaluate`), the binned spectra, the host redshift and the user's priors,
+        with the derived outputs if the joint spectral fit could be used."""
+        from .derived import failed
+
+        priors = priors or {}
+        training = self.prior["training"]
+        zero = np.where(np.isfinite(training), 0.0, -np.inf)  # a part that failed adds nothing
+        fit = output["fit"]
+        free, tied = (
+            (zero, zero) if fit is None else posterior.fit_parts(*fit.evidence, fit.exposure, *self.fit_settings)
+        )
+        series = zero if output["time_series"] is None else output["time_series"]
+        log_joint = posterior.fuse(free + tied, series, training, *self.weights)
+        matched = posterior.match(
+            free,
+            tied,
+            series,
+            training,
+            *self.weights,
+            self.redshift_grid,
+            self.levels,
+            classes=priors.get("classes"),
+            redshift_bounds=priors.get("redshift_bounds"),
+            groups=self.groups,
+        )
+        summary = posterior.summarise(
+            log_joint, self.redshift_grid, self.widths, self.measure, self.prior, host, **priors
+        )
+        probabilities = dict(zip(self.classes, summary["class_probabilities"].tolist()))
+        top = int(np.argmax(summary["class_probabilities"]))
+        warned, codes = list(matched["warnings"]), list(matched["warning_codes"])
+        peaks = summary["redshift_peaks"]
+        if len(peaks) > 1:  # another redshift peak holds 10% of the probability or more (`posterior.redshift_peaks`)
+            warned.append(f"second redshift near z {peaks[1][0]:.2f} ({peaks[1][1]:.0%})")
+            codes.append("second_redshift")
+        if summary["redshift"] < self.training_start[top] - TRAINING_MARGIN:
+            warned.append(TRAINING_RANGE_WARNING.format(name=self.classes[top], start=self.training_start[top]))
+            codes.append("below_training_range")
+        if fit is None:
+            derived, failures = failed(), {}
+        else:  # at the grid redshift nearest the top class's own redshift
+            z = summary["class_redshifts"][top]
+            cell = int(np.argmin(np.abs(self.redshift_grid - (z if np.isfinite(z) else summary["redshift"]))))
+            derived, failures = self._derived(found, fit, top, cell, peak_prior)
+        flags = dict.fromkeys(FLAGS, False) | summary["flags"] | derived.flags
+        flags |= {"fit_failed": fit is None, "time_series_failed": output["time_series"] is None}
+        flags["derived_failed"] = bool(failures)
+        if host is not None:  # outside the redshift's central 95% interval
+            low, high = posterior.central_interval(
+                self.redshift_grid, summary["redshift_posterior"], 0.95, summary["redshift_range"]
+            )
+            flags["host_redshift_overruled"] = not low <= host[0] <= high
+        rows = np.isfinite(found.flux) & np.isfinite(found.error) & (found.error > 0)
+        flags["low_coverage"] = bool(np.median(rows.sum(1)) < LOW_COVERAGE_ROWS)
+        if flags["few_classes_trained"]:  # the classes trained there are too few to compare the best with
+            matched |= dict.fromkeys(("class_confidence", "group_confidence"), "not assessed")
+        following = matched["next_best_class"]
         return Classification(
             model=self.name,
             fingerprint=self.fingerprint,
-            brightness_scan=self.scan,
             class_probabilities=probabilities,
-            equal_prior_probabilities=dict(zip(self.classes, found["equal_prior_probabilities"].tolist())),
+            equal_prior_probabilities=dict(zip(self.classes, summary["equal_prior_probabilities"].tolist())),
             p_ia=probabilities["Ia"],
-            redshift=found["redshift"],
-            redshift_probability=found["redshift_probability"],
-            redshift_peaks=found["redshift_peaks"],
-            redshift_68=found["redshift_68"],
-            redshift_95=found["redshift_95"],
+            redshift=summary["redshift"],
+            redshift_probability=summary["redshift_probability"],
+            redshift_peaks=summary["redshift_peaks"],
+            redshift_err_high=summary["redshift_err_high"],
+            redshift_err_low=summary["redshift_err_low"],
             redshift_grid=self.redshift_grid,
             redshift_cell_widths=self.widths.astype(np.float64),
-            redshift_posterior=found["redshift_posterior"],
-            class_redshift_posterior=found["class_redshift_posterior"],
-            class_redshifts=dict(zip(self.classes, found["class_redshifts"].tolist())),
-            log_evidence=found["log_evidence"],
-            source_probability=found["source_probability"],
-            untrained_share=found["untrained_share"],
-            trained_classes=[name for name, kept in zip(self.classes, found["trained_here"]) if kept],
+            redshift_posterior=summary["redshift_posterior"],
+            class_redshift_posterior=summary["class_redshift_posterior"],
+            class_redshifts=dict(zip(self.classes, summary["class_redshifts"].tolist())),
+            log_evidence=summary["log_evidence"],
+            trained_classes=[name for name, kept in zip(self.classes, summary["trained_here"]) if kept],
             flags=flags,
             best_match=(self.classes[matched["best_class"]], matched["best_redshift"]),
-            next_best_class=self.classes[matched["next_best_class"]],
-            match_gap=matched["match_gap"],
-            match_strength=matched["match_strength"],
-            warnings=matched["warnings"],
-            visits_used=prepared.visits.tolist(),
-            days_observed=float(prepared.days[-1] - prepared.days[0]),
-            signal_to_noise=prepared.signal_to_noise,
-            dropped_visits=prepared.dropped,
-            redshift_range=found["redshift_range"],
-            warning_codes=codes,
-            light_curve_check=_error_report(
-                output["light_curve_check"], output["light_curve_error_scale"], output["light_curve_check_failure"]
-            ),
-            brightness_failure=output["brightness_failure"],
+            next_best_class=None if following is None else self.classes[following],
+            confidence_gap=matched["confidence_gap"],
+            class_confidence=matched["class_confidence"],
+            warnings=warned,
+            spectra_used=found.used.tolist(),
+            spectrum_mjd=found.mjd.tolist(),
+            days_observed=float(found.mjd[-1] - found.mjd[0]),
+            snr_per_100A=float(found.snr_per_100A),
+            group=matched["group"],
+            group_confidence=matched["group_confidence"],
+            group_confidence_gap=matched["group_confidence_gap"],
+            spectra_dropped=found.dropped,
+            redshift_range=summary["redshift_range"],
+            warning_codes=[code for code in WARNING_CODES if code in codes or flags.get(code)],
+            fit_failure=output["fit_failure"],
+            time_series_failure=output["time_series_failure"],
+            derived_failures=failures,
+            **derived.fields(),
         )
+
+    def _derived(self, found, fit, cls, cell, peak_prior=None):
+        """The derived outputs at class ``cls`` and grid redshift ``cell`` (indices), and the reason each that raised
+        an error failed, each warned of."""
+        prepared = self.joint_fit.prepare(found.mjd, found.flux, found.error, peak_prior)
+        with _exact_float32(self.device):
+            out, failures = self.derived(prepared, found.mjd, cls, cell, fit.exposure, float(found.snr_per_100A))
+        for name, reason in failures.items():
+            warnings.warn(f"the {name} could not be measured ({reason}); the class and redshift are kept")
+        return out, failures
 
 
 _worker_model = None
@@ -911,8 +906,7 @@ def _reason(error):
 
 @contextlib.contextmanager
 def _stop_on_sigterm():
-    """A scheduler's SIGTERM stops a batch as Ctrl-C does, so the transients done are written first (main thread
-    only, where Python allows a handler)."""
+    """Let SIGTERM stop a batch as Ctrl-C does, so the transients done are written first (main thread only)."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -925,8 +919,8 @@ def _stop_on_sigterm():
 
 
 def _write(writers, pending):
-    """Write each file's waiting transients, emptying its list first, so that none is written twice. A stop (Ctrl-C,
-    or a scheduler's SIGTERM) that comes while they are written is held until they are, so that none is lost."""
+    """Write each file's waiting transients, emptying its list first so that none is written twice; a stop that
+    comes meanwhile is held until they are written."""
     with _stops_held():
         for n, writer in enumerate(writers):
             waiting, pending[n] = pending[n], {}
@@ -936,8 +930,7 @@ def _write(writers, pending):
 
 @contextlib.contextmanager
 def _stops_held():
-    """Hold Ctrl-C and SIGTERM until the block ends, then let them through (main thread only, where Python allows a
-    handler)."""
+    """Hold Ctrl-C and SIGTERM until the block ends, then let them through (main thread only)."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -956,8 +949,7 @@ def _stops_held():
 
 @contextlib.contextmanager
 def _exact_float32(device):
-    """No TF32 on a GPU, which cuDNN's convolutions and the matrix products use by default there, so the results
-    match a CPU's up to float32 rounding."""
+    """Turn TF32 off on a GPU for the block, so that results match a CPU's up to float32 rounding."""
     import torch
 
     if not str(device).startswith("cuda"):
@@ -971,28 +963,24 @@ def _exact_float32(device):
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved
 
 
-def _start_worker(path, files_sha256, plots, scan):
-    """Load the model in a worker process of `Model.classify_many`, to run on one core, and check it is the
-    caller's."""
+def _start_worker(path, files_sha256, plots):
+    """Load the model in a worker process, on one core, and check it is the caller's."""
     global _worker_model
-    import torch
-
-    torch.set_num_threads(1)
     if plots:
         import matplotlib
 
         matplotlib.use("Agg")
-    _worker_model = Model.from_package(path, scan=scan)
+    _worker_model = Model.from_package(path, threads=1)
     if _worker_model.files_sha256 != files_sha256:
         raise RuntimeError(f"the model package at {path} changed after it was loaded")
 
 
 class _Progress:
-    """A batch's progress in the ``strider`` log: each object at DEBUG, and how far it has got about every
-    `PROGRESS_SECONDS`, and when it ends, at INFO."""
+    """A batch's progress in the ``strider`` log: each object at DEBUG, a count every `PROGRESS_SECONDS` at INFO."""
 
     def __init__(self, workers):
         self.done = self.failed = 0
+        self.memory = None  # the most memory a process has used, in MB
         self.started = self.reported = time.monotonic()
         self.last_line = None  # the counts the last progress line gave
         LOG.info("classifying on %d worker%s", workers, "s" if workers > 1 else "")
@@ -1001,31 +989,35 @@ class _Progress:
         self.done += 1
         result = outcome.result
         self.failed += isinstance(result, str)
+        if outcome.peak_memory_mb is not None:
+            self.memory = max(self.memory or 0.0, outcome.peak_memory_mb)
         if LOG.isEnabledFor(logging.DEBUG):
             failed = isinstance(result, str)
-            status = "failed" if failed else "spectra only" if result.flags["brightness_failed"] else "ok"
+            status = "failed" if failed else result.status
             took = "" if outcome.seconds is None else f" in {_duration(outcome.seconds)}"
             memory = "" if outcome.peak_memory_mb is None else f", peak memory {outcome.peak_memory_mb:.0f} MB"
             LOG.debug("%s: %s%s%s", key, status, took, memory, extra=self._counts())
 
     def report(self):
-        """Say how far the batch has got, if it has not said so for `PROGRESS_SECONDS`."""
+        """Log the counts, if not logged for `PROGRESS_SECONDS`."""
         if time.monotonic() - self.reported >= PROGRESS_SECONDS:
             self.reported, self.last_line = time.monotonic(), (self.done, self.failed)
             took = _duration(self.reported - self.started)
-            LOG.info("%d done, %d failed, after %s", self.done, self.failed, took, extra=self._counts())
+            classified = self.done - self.failed
+            LOG.info("%d classified, %d failed, after %s", classified, self.failed, took, extra=self._counts())
 
     def finish(self):
-        """Say the batch has ended, with its counts and time unless the last progress line has just given them."""
+        """Log the end, with the counts unless the last progress line has just given them."""
         if self.last_line == (self.done, self.failed) and time.monotonic() - self.reported < 5.0:
             LOG.info("finished", extra=self._counts())
         else:
             took = _duration(time.monotonic() - self.started)
-            LOG.info("finished: %d done, %d failed, in %s", self.done, self.failed, took, extra=self._counts())
+            classified = self.done - self.failed
+            LOG.info("finished: %d classified, %d failed, in %s", classified, self.failed, took, extra=self._counts())
 
     def _counts(self):
-        """The counts so far, on each record, for a display that follows them (`strider.terminal.LiveLine`)."""
-        return {"done": self.done, "failed": self.failed}
+        """The counts and the most memory so far, on each record, for `strider.terminal.LiveLine`."""
+        return {"done": self.done, "failed": self.failed, "peak_memory_mb": self.memory}
 
 
 def _duration(seconds):
@@ -1038,49 +1030,31 @@ def _duration(seconds):
     return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
 
 
+def _peak_prior(date, error, wrong=None):
+    """The joint fit's peak-date prior (`strider.spectral_fit.peak_prior_of`), or None."""
+    from .spectral_fit import peak_prior_of
+
+    if date is None and error is not None:
+        raise ValueError("peak_mjd_error needs a peak_mjd")
+    if wrong is not None and not (isinstance(wrong, numbers.Real) and 0 <= wrong < 1):
+        raise ValueError(f"peak_mjd_wrong {wrong!r} must be a number from 0 up to 1")
+    prior = peak_prior_of(None if date is None else (date, error, wrong))
+    if prior is not None and prior[0] >= JD_START:
+        raise ValueError(
+            f"peak_mjd {prior[0]:.15g} looks like a JD, not an MJD; give MJD = JD − 2400000.5, here "
+            f"{prior[0] - 2400000.5:.15g}"
+        )
+    return prior
+
+
 def _checked_max_spectra(value):
     if value is not None and not (isinstance(value, numbers.Integral) and value >= 1):
         raise ValueError(f"max_spectra must be a whole number of at least 1, or None for all, not {value!r}")
     return None if value is None else int(value)
 
 
-def _scaling_brightness(light_curve_errors, error_scale):
-    """Whether the light curve's errors are to be scaled by what their check finds: ``"correct"`` yes, ``"check"``
-    no. Refused with an ``error_scale`` other than 1, which would correct the same noise."""
-    if light_curve_errors not in ("check", "correct"):
-        raise ValueError(f'light_curve_errors must be "check" or "correct", not {light_curve_errors!r}')
-    if light_curve_errors == "correct" and error_scale != 1.0:
-        raise ValueError(
-            'give error_scale or light_curve_errors="correct", not both: they would correct the same noise twice'
-        )
-    return light_curve_errors == "correct"
-
-
-def _error_report(check, applied, failure=None):
-    """The light curve's error check (`strider.brightness.check_errors`) as a result records it, with the reason if the
-    check itself failed."""
-    if failure is not None:
-        status = "failed"
-    elif not check.measured:
-        status = "too_few_points"
-    elif check.scale == 1.0:
-        status = "fine"
-    else:
-        status = "corrected" if applied > 1.0 else "too_small"
-    return {
-        "status": status,
-        "scatter": check.scatter,
-        "scatter_squared_se": check.scatter_squared_se,
-        "points": check.points,
-        "scale": check.scale,
-        "scale_used": applied,
-        "failure": failure,
-    }
-
-
 def _distinct(objects, order):
-    """The objects as (id, transient) pairs, each id added to ``order`` as it comes; an id seen before stops the
-    batch."""
+    """The objects as (id, transient) pairs, each id added to ``order``; a repeated id stops the batch."""
     seen = set()
     for key, transient in objects.items() if isinstance(objects, Mapping) else objects:
         if str(key) in seen:
@@ -1113,9 +1087,8 @@ class _Stop(Exception):
 
 
 def _finished_before_stop(stream):
-    """The results a batch's workers had finished when the batch stopped while handling another: thrown a stop,
-    `Model._each` ends its workers and hands those results over before it ends. Nothing for a stream that has ended,
-    or that runs no workers."""
+    """The results the workers had finished when the batch stopped outside the stream: thrown `_Stop`,
+    `Model._each` ends its workers and hands them over."""
     found = []
     try:
         item = stream.throw(_Stop())
@@ -1128,9 +1101,8 @@ def _finished_before_stop(stream):
 
 
 def _finished_jobs(running, timeout=None):
-    """The id and outcome of each job that has finished, taken out of ``running`` (futures by id); or, if none has
-    within ``timeout`` seconds, (None, None), so that the batch can write what is due. A job that failed (its worker
-    died) raises once the others that finished are handed over."""
+    """The id and outcome of each finished job, taken out of ``running``; (None, None) if none finishes within
+    ``timeout``. A job whose worker died raises after the others are handed over."""
     done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
     if not done:
         yield None, None
@@ -1157,17 +1129,23 @@ def _worker_result(job):
     return _worker_model._for_batch(*job)
 
 
+@dataclass
+class _Logged(_Outcome):
+    """A batch's outcome with the warnings classifying the object gave, to log under its name."""
+
+    warnings: list[str] = field(default_factory=list)
+
+
 def _input_facts(transient, result):
-    """The fingerprint of a transient's input, and the MJD of its last visit the result used (None where unknown)."""
+    """The input's fingerprint and the MJD of the last spectrum used (None where unknown)."""
     if transient is None:
         return None, None
-    used = [] if isinstance(result, str) else result.visits_used
-    return input_fingerprint(transient), max((transient.visits[i].mjd for i in used), default=None)
+    dates = [] if isinstance(result, str) else result.spectrum_mjd
+    return input_fingerprint(transient), max(dates, default=None)
 
 
 def _peak_memory_mb():
-    """The most memory this process has used so far, in MB: the most it has held at once, not what one object
-    needed. None where it cannot be read, as on Windows."""
+    """The most memory this process has held at once, in MB, not what one object needed; None on Windows."""
     try:
         import resource
     except ImportError:
@@ -1176,43 +1154,77 @@ def _peak_memory_mb():
     return (peak if sys.platform == "darwin" else peak * 1024) / 1e6
 
 
-def _save_figure(result, folder, key):
-    """Save a result's figure as ``<key>.png`` in ``folder``, the key's characters other than letters, digits, '.',
-    '-' and '_' replaced by '_'."""
+def _reset_gpu_peak(device):
+    """Start measuring anew the most memory PyTorch allocates on a CUDA GPU (`_gpu_peak_memory_mb`)."""
+    if str(device).startswith("cuda"):
+        import torch
+
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _gpu_peak_memory_mb(device):
+    """On a CUDA GPU, the most memory PyTorch allocated since `_reset_gpu_peak`; on a Mac's GPU, the memory it holds
+    for this process, which keeps what PyTorch frees for reuse and so is close to the most used; in MB. None on a
+    CPU."""
+    import torch
+
+    device = str(device)
+    if device.startswith("cuda"):
+        return torch.cuda.max_memory_allocated(device) / 1e6
+    if device.startswith("mps"):
+        return torch.mps.driver_allocated_memory() / 1e6
+    return None
+
+
+def _save_figure(result, folder, key, steps=None):
+    """Save a result's figure in ``folder`` (`figure_name`), with the build-up if ``steps`` are given."""
     import matplotlib.pyplot as plt
 
-    plt.close(result.plot(Path(folder) / figure_name(key), name=str(key)))
+    from .plot import figure
+
+    if steps is None:
+        plt.close(result.plot(Path(folder) / figure_name(key), name=str(key)))
+        return
+    drawn = figure(result, str(key), steps)
+    drawn.savefig(Path(folder) / figure_name(key), dpi=200, bbox_inches="tight")
+    plt.close(drawn)
 
 
 def figure_name(key):
-    """The file name of a transient's figure: ``<key>.png``, the key's characters other than letters, digits, '.',
-    '-' and '_' replaced by '_', and then a short code of the key, so 'a/b' and 'a_b' do not share a file."""
+    """``<key>.png``, other characters than letters, digits, '.', '-' and '_' as '_'. A short hash is added if any
+    was replaced or the key has a capital, so that 'a/b' and 'a_b', or 'SN1' and 'sn1', never share a file."""
     key = str(key)
     safe = re.sub(r"[^\w.-]", "_", key)
-    return f"{safe}.png" if safe == key else f"{safe}-{hashlib.sha256(key.encode()).hexdigest()[:8]}.png"
+    return f"{safe}.png" if safe == key.lower() else f"{safe}-{hashlib.sha256(key.encode()).hexdigest()[:8]}.png"
 
 
-def _visit_columns(transient):
-    """A transient's visits as five lists, one entry per visit: wavelength, flux, error, mjd and mask."""
+def _in_input(result, positions):
+    """Give a result's spectra used and left out by their positions in the input, each spectrum's in ``positions``."""
+    result.spectra_used = [positions[i] for i in result.spectra_used]
+    result.spectra_dropped = dict(sorted((positions[i], reason) for i, reason in result.spectra_dropped.items()))
+
+
+def _spectrum_columns(transient):
+    """A transient's wavelength, flux, error, mjd and mask, each a list over its spectra."""
     names = ("wavelength", "flux", "error", "mjd", "mask")
-    return [[getattr(visit, name) for visit in transient.visits] for name in names]
+    return [[getattr(spectrum, name) for spectrum in transient.spectra] for name in names]
 
 
 def _transient(data, flux, error, mjd, mask):
-    """The transient of `Model.classify`'s inputs, each visit's arrays as given."""
+    """The transient of `Model.classify`'s inputs, each spectrum's arrays as given."""
     if flux is None:
         return data if isinstance(data, Transient) else Transient.from_table(data)
     if error is None:
         raise ValueError("flux errors are required; give the 1σ error of every pixel")
-    if len(data) and np.ndim(next(iter(data))) == 0:  # one wavelength array for every visit, as prepare reads it
+    if len(data) and np.ndim(next(iter(data))) == 0:  # one wavelength array for every spectrum, as `rows` reads it
         data = [np.asarray(data, dtype=np.float64)] * len(flux)
     parts = (data, flux, error, mask if mask is not None else [None] * len(flux), np.atleast_1d(mjd))
     if len({len(part) for part in parts}) > 1:
         raise ValueError(
-            "wavelength, flux, error, mask and mjd must give the same number of visits; they give "
+            "wavelength, flux, error, mask and mjd must give the same number of spectra; they give "
             + ", ".join(str(len(part)) for part in parts)
         )
-    return Transient([Visit(w, f, e, t, m) for w, f, e, m, t in zip(*parts)])
+    return Transient([Spectrum(w, f, e, t, m) for w, f, e, m, t in zip(*parts)])
 
 
 def _steps(steps, count):
@@ -1220,6 +1232,8 @@ def _steps(steps, count):
     if steps is None:
         fewer = [k for k in (1, 2, 3, 5, 10, 20) if k < count]
         return [k for k in fewer if k != 2 or len(fewer) < 6] + [count]  # at most six
+    if isinstance(steps, str) and steps == "all":
+        return list(range(1, count + 1))
     if isinstance(steps, (numbers.Number, str)):
         raise ValueError(f"steps {steps!r} must be a sequence of numbers of spectra, such as [5] or range(3, 9)")
     steps = list(steps)
@@ -1231,19 +1245,9 @@ def _steps(steps, count):
     return steps
 
 
-def _checked_error_scale(value):
-    """``error_scale`` checked: ``"auto"``, or a number from 0.001 to 1000."""
-    if isinstance(value, str) and value == "auto":
-        return value
-    real = isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
-    if not (real and 1e-3 <= float(value) <= 1e3):
-        raise ValueError(f'error_scale {value!r} must be "auto" or a number from 0.001 to 1000')
-    return float(value)
-
-
 def _host(redshift, error, grid):
-    """A host redshift and its error given together, or None; refused more than `HOST_REDSHIFT_LIMIT` errors outside
-    the grid, where it has no cell to multiply."""
+    """A host redshift and its error, or None; refused more than `HOST_REDSHIFT_LIMIT` errors outside the grid,
+    where it would weigh no grid redshift."""
     if redshift is None and error is None:
         return None
     if redshift is None or error is None:
@@ -1262,23 +1266,21 @@ def _host(redshift, error, grid):
 
 
 def load_model(
-    name: str | os.PathLike | None = None, device: str = "cpu", sha256: str | None = None, scan: str = "fast"
+    name: str | os.PathLike | None = None, device: str = "cpu", sha256: str | None = None, threads: int | None = None
 ) -> Model:
-    """Load a model. A released model is downloaded the first time you use it.
+    """Load a model. A released model is downloaded on first use.
 
     Parameters
     ----------
     name : str or path-like, optional
-        A released model's name (see ``strider models``), ``"test"`` for the bundled test model, or the path to a
-        model package. If left out, the default model.
+        A released model's name (``strider models``), ``"test"`` for the bundled test model, or a package's path;
+        the default model if left out.
     device : str
-        The PyTorch device to run on, ``cpu`` or ``cuda``.
+        ``cpu``, ``cuda`` or ``mps`` (a Mac's GPU), or one with its index, such as ``cuda:1``.
     sha256 : str, optional
-        For a package file given by path, its expected sha256: the file is refused if it differs. A released model
-        is always checked against its own.
-    scan : str
-        How the brightness comparison searches peak dates: ``fast`` (the default), or ``full``, which starts 4 times
-        finer, is slower, and is the scan STRIDER 0.1 used.
+        A package file's expected sha256. A released model is always checked against its own.
+    threads : int, optional
+        How many CPU threads PyTorch uses in this process; by default PyTorch's choice.
 
     Returns
     -------
@@ -1287,9 +1289,9 @@ def load_model(
     Raises
     ------
     FileNotFoundError
-        If ``name`` looks like a path (it has a directory or ends in ``.tar.gz``) and there is no package there.
+        If ``name`` looks like a path and there is no package there.
     ValueError
-        If ``name`` is not a released model, or STRIDER cannot read the package.
+        If ``name`` is not a released model, or the package cannot be read.
     """
     named = name is None or str(name) in (*registry.MODELS, registry.TEST_MODEL)
     if not named and (Path(name).exists() or len(Path(name).parts) > 1 or str(name).endswith(".tar.gz")):
@@ -1299,5 +1301,5 @@ def load_model(
             found = hashlib.sha256(Path(name).read_bytes()).hexdigest()
             if found != sha256.lower():
                 raise ValueError(f"{name} has sha256 {found}, not the {sha256} expected")
-        return Model.from_package(Path(name), device, scan)
-    return Model.from_package(registry.fetch(name), device, scan)
+        return Model.from_package(Path(name), device, threads)
+    return Model.from_package(registry.fetch(name), device, threads)

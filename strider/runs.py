@@ -1,12 +1,10 @@
-"""Runs of many transients written to a parquet file: the run's record, saving a part at a time, resuming a run that
-stopped, and splitting a run into jobs and joining their results.
+"""Runs of many transients written to a parquet file: the run's record, saving a part at a time, resuming, and
+splitting a run into jobs and joining their results. See docs/running_at_scale.rst.
 
-A run writes its results to ``<output>.parts``, one parquet file per write. Each part is written to a temporary file,
-flushed to disk and renamed, so a part is either whole or absent. The folder is locked while a run uses it. The parts
-are joined into ``<output>`` only when every object is done; a run that stops keeps them, and resuming carries on
-from them. The run's record is kept in ``_record.json`` and in every parquet file's metadata. The
-folder's other files start with ``_``, so ``pyarrow.parquet.read_table`` reads the folder as the results saved so
-far.
+A run writes its results to ``<output>.parts``, locked while in use, one parquet file per write: each is written to a
+temporary file, flushed and renamed, so a part is whole or absent. The parts are joined into ``<output>`` only when
+every object is done. The run's record is kept in ``_record.json`` and in every parquet file's metadata; the folder's
+other files start with ``_``, so ``pyarrow.parquet.read_table`` reads the folder as the results saved so far.
 """
 
 import errno
@@ -27,15 +25,8 @@ __all__ = ["run_record", "in_job", "checked_job", "read_record", "summary", "mer
 RUN_FORMAT = "strider-run-1"
 RECORD_KEY = b"strider_run"
 # the columns that say how a row was run rather than what was found, left out when duplicates are compared
-RUN_COLUMNS = ("settings_fingerprint", "seconds", "cpu_seconds", "peak_memory_mb")
-SUMMARY_COLUMNS = (
-    "status",
-    "warning_codes",
-    "light_curve_check",
-    "seconds",
-    "cpu_seconds",
-    "peak_memory_mb",
-)
+RUN_COLUMNS = ("settings_fingerprint", "seconds", "cpu_seconds", "peak_memory_mb", "gpu_peak_memory_mb")
+SUMMARY_COLUMNS = ("status", "warning_codes", "n_spectra_used", *RUN_COLUMNS[1:])
 
 
 def run_record(
@@ -44,18 +35,11 @@ def run_record(
     source=None,
     job=None,
     workers=1,
-    error_scale=1.0,
-    light_curve_errors="check",
     max_spectra=None,
 ) -> dict:
-    """The record of a run: the model, the settings that change results, the input, the job and each session's
-    environment.
-
-    ``priors`` are the user's priors as `strider.Model.classify_many` takes them, and ``source`` describes the input:
-    its ``path`` and ``sha256``, the ``only`` objects chosen from it, and the ``columns``, ``wavelength_unit`` and
-    ``flux_density`` it was read with. The ``settings_fingerprint`` covers the model, the STRIDER and schema versions
-    and the settings, not the input, the job or the environment.
-    """
+    """The record of a run: the model, the settings that change results, the input (``source``), the job and each
+    session's environment. Its ``settings_fingerprint`` covers the model, the STRIDER and schema versions and the
+    settings, not the input, the job or the environment. An open end of the redshift range is written as None."""
     from . import __version__
     from .io import SCHEMA_VERSION
 
@@ -68,21 +52,32 @@ def run_record(
         "model": model.name,
         "fingerprint": model.fingerprint,
         "package_sha256": model.files_sha256,
-        "scan": model.scan,
         "classes": [classes] if isinstance(classes, str) else None if classes is None else list(classes),
         "class_prior": priors.get("class_prior"),
-        "redshift_range": None if priors.get("redshift_range") is None else list(priors["redshift_range"]),
+        "redshift_range": None
+        if priors.get("redshift_range") is None
+        else [float(end) if np.isfinite(end) else None for end in priors["redshift_range"]],
         "redshift_prior_sha256": None
         if redshift_prior is None
         else hashlib.sha256(np.ascontiguousarray(redshift_prior, "<f8").tobytes()).hexdigest(),
         "host_redshift_outlier": priors.get("host_redshift_outlier"),
-        "error_scale": error_scale,
-        "light_curve_errors": light_curve_errors,
         "max_spectra": max_spectra,
+        "start": source.get("start"),
+        "end": source.get("end"),
+        "omit": None if source.get("omit") is None else sorted(str(key) for key in source["omit"]),
+        "host_z": source.get("host_z"),
+        "peak_mjd": source.get("peak_mjd"),
+        "peak_mjd_error": source.get("peak_mjd_error"),
+        "peak_mjd_wrong": source.get("peak_mjd_wrong"),
         "columns": source.get("columns"),
         "wavelength_unit": source.get("wavelength_unit", "angstrom"),
         "flux_density": source.get("flux_density", "f_lambda"),
     }
+    if source.get("accumulate"):  # only when asked, so that it leaves other runs' settings fingerprints unchanged
+        settings["accumulate"] = True
+    for name in ("best", "drop_spectra"):  # likewise
+        if source.get(name) is not None:
+            settings[name] = source[name]
     only = source.get("only")
     started = _now()
     return {
@@ -103,8 +98,8 @@ def run_record(
 
 
 def environment(workers=1) -> dict:
-    """The versions and machine a session used, and its workers and the threads each ran. They can change results
-    within rounding, so they are recorded."""
+    """The versions, machine, workers and threads a session used, recorded as they can change results within
+    rounding."""
     import scipy
     import torch
 
@@ -131,9 +126,8 @@ def checked_job(job) -> tuple[int, int]:
 
 
 def in_job(key, job) -> bool:
-    """Whether object ``key`` falls to ``job`` (k, n): the first 16 hex digits of the sha256 of its id as UTF-8
-    text, modulo n, are k. It depends on the id alone, so the jobs share an input the same way on any machine and in
-    any input order."""
+    """Whether object ``key`` falls to ``job`` (k, n): the first 16 hex digits of the sha256 of its UTF-8 id, modulo
+    n, are k, so jobs share an input the same way on any machine and in any order."""
     k, n = job
     return int(hashlib.sha256(str(key).encode()).hexdigest()[:16], 16) % n == k
 
@@ -144,15 +138,15 @@ def read_record(path) -> dict:
 
     metadata = pq.read_schema(path).metadata or {}
     if RECORD_KEY not in metadata:
-        raise ValueError(f"{path} has no record of its run; it was not written by STRIDER 0.2 or later")
+        raise ValueError(f"{path} has no record of its run, so STRIDER did not write it")
     return json.loads(metadata[RECORD_KEY])
 
 
 def summary(tables) -> dict:
-    """What tables of results hold, together: how many objects, by status, warning code and light-curve error check,
-    and what they took where it was measured (seconds per object, CPU seconds and the most memory a process used;
-    None if none was, as for transients scored together on a GPU). The tables need only `SUMMARY_COLUMNS`."""
-    objects, status, codes, checks, seconds, cpu, memory = 0, {}, {}, {}, [], [], []
+    """What tables of results (`SUMMARY_COLUMNS` at least) hold together: objects by status and warning code, and
+    the time and memory they took where measured. The time per spectrum is each object's time over the spectra it
+    used."""
+    objects, status, codes, seconds, per_spectrum, cpu, memory, gpu = 0, {}, {}, [], [], [], [], []
 
     def count(found, value):
         found[value] = found.get(value, 0) + 1
@@ -165,19 +159,21 @@ def summary(tables) -> dict:
         for found in columns["warning_codes"]:
             for code in found or []:
                 count(codes, code)
-        for value in columns["light_curve_check"]:
-            if value:
-                count(checks, value)
         seconds += [value for value in columns["seconds"] if value is not None]
+        per_spectrum += [
+            value / used
+            for value, used in zip(columns["seconds"], columns["n_spectra_used"])
+            if value is not None and used
+        ]
         cpu += [value for value in columns["cpu_seconds"] if value is not None]
         memory += [value for value in columns["peak_memory_mb"] if value is not None]
+        gpu += [value for value in columns["gpu_peak_memory_mb"] if value is not None]
     seconds = np.array(seconds, dtype=float)
     measured = len(seconds) > 0
     return {
         "objects": objects,
         "status": dict(sorted(status.items())),
         "warning_codes": dict(sorted(codes.items())),
-        "light_curve_check": dict(sorted(checks.items())),
         "seconds_per_object": {
             "measured": len(seconds),
             "total": float(seconds.sum()) if measured else None,
@@ -185,8 +181,10 @@ def summary(tables) -> dict:
             "p90": float(np.percentile(seconds, 90)) if measured else None,
             "max": float(seconds.max()) if measured else None,
         },
+        "seconds_per_spectrum": {"median": float(np.median(per_spectrum)) if per_spectrum else None},
         "cpu_seconds": float(sum(cpu)) if cpu else None,
         "largest_memory_mb": max(memory, default=None),
+        "largest_gpu_memory_mb": max(gpu, default=None),
     }
 
 
@@ -195,7 +193,7 @@ def _now() -> str:
 
 
 def _canonical(value) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _with_record(table, record):
@@ -203,8 +201,8 @@ def _with_record(table, record):
 
 
 def _durable_replace(temporary: Path, final: Path) -> None:
-    """Flush ``temporary`` to disk, rename it to ``final``, and flush the folder, so a crash leaves one or the
-    other, whole. A failure to flush is an error."""
+    """Flush ``temporary`` to disk, rename it to ``final`` and flush the folder, so a crash leaves one or the other
+    whole."""
     with open(temporary, "rb") as written:
         os.fsync(written.fileno())
     os.replace(temporary, final)
@@ -219,27 +217,16 @@ def _flush_folder(folder) -> None:
     try:
         os.fsync(descriptor)
     except OSError as error:
-        if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):  # a file system that cannot
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):  # these mean it cannot flush a folder
             raise
     finally:
         os.close(descriptor)
 
 
 class Parts:
-    """The parts folder of a run writing ``path``, a parquet file: locked while open, written a whole part at a time,
-    and joined into ``path`` when the run is done.
-
-    Parameters
-    ----------
-    path : path-like
-        The parquet file the run writes.
-    schema : pyarrow.Schema
-        The results schema, for joining a run with no rows.
-    record : dict
-        The run's record (`run_record`).
-    resume : bool
-        Carry on from the parts of a run that stopped, if its record allows it; with none, start the run.
-    """
+    """The parts folder of a run writing the parquet file ``path``: locked while open, written a whole part at a
+    time, and joined into ``path`` when the run is done. ``schema`` serves a run with no rows, and ``resume`` carries
+    on from a stopped run's parts if its ``record`` allows it."""
 
     def __init__(self, path, schema, record, resume=False):
         self.path, self.schema = Path(path), schema
@@ -290,9 +277,8 @@ class Parts:
         self.count += 1
 
     def finish(self, seen=None) -> None:
-        """Join the parts into the run's file, a part at a time, and remove them, holding the folder throughout.
-        ``seen`` are the ids of this run's input; a part that holds another object means the input changed, and
-        nothing is joined."""
+        """Join the parts into the run's file and remove them, holding the folder throughout. A part holding an object
+        not in ``seen``, this run's input, means the input changed, and nothing is joined."""
         import pyarrow.parquet as pq
 
         try:
@@ -334,9 +320,8 @@ class RunBusy(ValueError):
 
 
 def _locked(path):
-    """``path`` opened and locked for this process alone; another process that tries is refused at once. The lock
-    goes when the file is closed or the process ends, however it ends. Where there are no file locks, as on Windows, a
-    run is refused."""
+    """``path`` opened and locked for this process alone, until it is closed or the process ends; another process is
+    refused at once. Without file locks, as on Windows, a run is refused."""
     try:
         import fcntl
     except ImportError:
@@ -357,13 +342,15 @@ def _locked(path):
 
 def _resumable(saved, current, folder):
     """The stopped run's record with this session added, if this run may carry it on: the same STRIDER version,
-    model, settings, job, input file and selection. Another environment is allowed, with a warning, as it changes
-    results only within rounding."""
+    model, settings, job, input and selection. Another environment only warns, as it changes results within rounding."""
+    changed = [
+        f"{name}: {saved['settings'].get(name)} then, {current['settings'].get(name)} now"
+        for name in sorted(set(saved["settings"]) | set(current["settings"]))
+        if saved["settings"].get(name) != current["settings"].get(name)
+    ]
     checks = (
         ("the STRIDER version", saved["settings"]["strider_version"], current["settings"]["strider_version"]),
         ("the model package", saved["settings"]["package_sha256"], current["settings"]["package_sha256"]),
-        ("the brightness scan", saved["settings"]["scan"], current["settings"]["scan"]),
-        ("the settings", saved["settings_fingerprint"], current["settings_fingerprint"]),
         ("the job", saved["job"], current["job"]),
         ("the objects chosen", saved["input"]["only"], current["input"]["only"]),
     )
@@ -373,6 +360,11 @@ def _resumable(saved, current, folder):
                 f"cannot resume {folder}: {label} changed since it stopped ({there} then, {here} now); write to a "
                 "new output"
             )
+    if changed or saved["settings_fingerprint"] != current["settings_fingerprint"]:
+        raise ValueError(
+            f"cannot resume {folder}: the settings changed since it stopped ({'; '.join(changed)}); write to a new "
+            "output"
+        )
     then, now = saved["input"]["sha256"], current["input"]["sha256"]
     if then != now:
         why = (
@@ -400,16 +392,10 @@ def _fingerprints(part):
 
 
 def merge(paths, output, partial=False) -> dict:
-    """Join the results files of a run's jobs into one, a batch of rows at a time.
+    """Join the results files of a run's jobs into ``output``, a batch of rows at a time, and return its record.
 
-    Every file must come from the same model, settings, input file and selection of objects, and the jobs must be
-    complete: each of 0 to N - 1 once, of a run whose input file is recorded, unless ``partial``. An object in two
-    files must have the same results there (its time and memory aside); it is kept once, from the lowest job.
-
-    Returns
-    -------
-    dict
-        The merged file's record.
+    The files must share a model, settings, input file and selection, and hold each job 0 to N - 1 once, unless
+    ``partial``. An object in two files must have the same results there; it is kept once, from the lowest job.
     """
     paths, output = [Path(path) for path in paths], Path(output)
     if output.exists():
@@ -436,6 +422,22 @@ def merge(paths, output, partial=False) -> dict:
     return record
 
 
+def _why_incomplete(jobs, counts, each_once):
+    """Why jobs do not make a whole run, and what to do."""
+    if each_once:
+        return "the run did not record its input file, so it cannot be checked whole; join it with --partial"
+    if len(counts) > 1:
+        return f"the files come from runs split into different numbers of jobs ({', '.join(map(str, sorted(counts)))})"
+    n, given = next(iter(counts)), [k for k, _ in jobs]
+    twice = sorted({k for k in given if given.count(k) > 1})
+    if twice:
+        return f"job {twice[0]}/{n} is given twice; give each job once"
+    missing = ", ".join(f"{k}/{n}" for k in range(n) if k not in given)
+    return (
+        f"job {missing} {'is' if ',' not in missing else 'are'} missing: add it, or join what there is with --partial"
+    )
+
+
 def _merged(paths, output, partial):
     """`merge`'s work, its output already held."""
     import pyarrow as pa
@@ -452,11 +454,10 @@ def _merged(paths, output, partial):
             raise ValueError(f"{path} was run on another input file, or other objects of it, than {paths[0]}")
     jobs = sorted(tuple(record["job"] or (0, 1)) for record in records)
     counts = {n for _, n in jobs}
-    each_once = len(counts) == 1 and [k for k, _ in jobs] == list(range(counts.pop()))
+    each_once = len(counts) == 1 and [k for k, _ in jobs] == list(range(next(iter(counts))))
     complete = each_once and first["input"]["sha256"] is not None
     if not (complete or partial):
-        why = "are not each of one run's once" if not each_once else "come from a run whose input file is not recorded"
-        raise ValueError(f"the jobs given, {', '.join(f'{k}/{n}' for k, n in jobs)}, {why}; or give partial")
+        raise ValueError(_why_incomplete(jobs, counts, each_once))
     ordered = [path for path, _ in sorted(zip(paths, records), key=lambda pair: pair[1]["job"] or [0])]
     kept, chosen, summaries = {}, [], []
     for path in ordered:  # which rows to keep, and what they hold
@@ -466,7 +467,8 @@ def _merged(paths, output, partial):
             rows, keep = batch.select(science).to_pylist(), []
             for row in rows:
                 key = row["object_id"]
-                found = hashlib.sha256(_canonical(row).encode()).hexdigest()  # NaN equals NaN here
+                text = json.dumps(row, sort_keys=True, separators=(",", ":"))  # a NaN gives the same text as a NaN
+                found = hashlib.sha256(text.encode()).hexdigest()
                 if key in kept and kept[key] != found:
                     raise ValueError(f"object {key} has different results in two of the files")
                 keep.append(key not in kept)

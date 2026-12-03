@@ -1,23 +1,54 @@
-"""The figure of one result (`strider.Classification.plot`), and of results as the spectra arrive
-(`strider.Model.plot_accumulation`), drawn with matplotlib and cmasher's colour maps."""
+"""The figure of a result (`strider.Classification.plot`), and with how it built up as the spectra arrived
+(`strider.Model.plot_accumulation`), drawn with matplotlib and cmasher's colour maps. docs/results.rst describes its
+panels: (a) the spectra against the best template, (b) the light curve, (c) the probability map, (d) the build-up.
+"""
 
 import textwrap
-import warnings
 
+import matplotlib
 import numpy as np
 
-from .bands import EDGES
-from .io import _percent, _tier
+from .io import FEW_CLASSES, LEVELS, _name, _percent, _tier
 from .posterior import _cell_edges
-from .preprocess import network_inputs
+from .preprocess import ROW_EDGES
 
-__all__ = ["accumulation", "figure", "pyplot"]
+__all__ = ["figure", "pyplot"]
 
-BLUE, GREEN, ORANGE, GREY = "#2468A0", "#286044", "#B5651D", "#777777"  # SN Ia, the true redshift, other classes
-BANDS = ("#4A4FA8", "#2A8A5C", "#D08A2A", "#C0392B")  # the four bands, blue to red
+PAGE, FACE, BAND = "#FBF7EE", "#FDFAF3", "#F5EEDC"  # parchment: the page, the panels and the header's band
+INK, LABEL, DETAIL = "#2B2118", "#5E4E3A", "#45382A"  # brown-black ink; the header's labels and details
+RULES = ((0.42, 1.2), (0.465, 0.5), (1.375, 0.5), (1.42, 1.2))  # the header's rules: inches from its top, width
+LEVEL_COLOURS = {"high": "#2F5233", "medium": "#8A6A14", "low": "#9B3A24"}  # forest, ochre, rust
+TIER = {
+    "green": LEVEL_COLOURS["high"],
+    "yellow": LEVEL_COLOURS["medium"],
+    "orange": "#B0601A",
+    "red": LEVEL_COLOURS["low"],
+}
+CLASS_COLOURS = {  # by family: thermonuclear blues, hydrogen-rich reds, stripped-envelope purples, rare browns
+    "Ia": "#2468A0",
+    "Iax": "#0AC6D7",
+    "91bg": "#465FE4",
+    "IIP": "#C71B2B",
+    "IIL": "#F2980A",
+    "IIn": "#990F43",
+    "IIb": "#E96B04",
+    "Ib": "#CA59B5",
+    "Ic": "#670BC0",
+    "Ic-BL": "#C88DCC",
+    "SLSN": "#A90891",
+    "TDE": "#925001",
+    "ILOT": "#968D1D",
+    "KN": "#893603",
+    "PISN": "#97720E",
+}
+OTHERS, UNNAMED = "#D9D9D9", "#7A6A58"  # the other classes summed; a class without a colour of its own
+REDSHIFT, PEAK, TRUTH = "#D44207", "#3175C5", "#286044"  # (d)'s redshift and peak date; a true value
+RING = "#C0392B"  # a spectrum far from the light curve
+ROWS = np.sqrt(ROW_EDGES[1:] * ROW_EDGES[:-1])  # Å, the centre of each wavelength bin
 STYLE = {
     "font.family": "STIXGeneral",
     "mathtext.fontset": "stix",
+    "text.hinting": "no_hinting",  # the same text widths at any dpi and in any matplotlib version
     "font.size": 9,
     "axes.titlesize": 10,
     "axes.labelsize": 9.5,
@@ -25,18 +56,28 @@ STYLE = {
     "ytick.labelsize": 8,
     "legend.fontsize": 7.5,
     "axes.linewidth": 0.6,
+    "axes.grid": False,
     "xtick.direction": "out",
     "ytick.direction": "in",
     "xtick.major.size": 3,
     "ytick.major.size": 3,
-    "figure.facecolor": "white",
-    "savefig.facecolor": "white",
+    "figure.facecolor": PAGE,
+    "savefig.facecolor": PAGE,
+    "axes.facecolor": FACE,
+    **dict.fromkeys(
+        ("text.color", "axes.labelcolor", "axes.edgecolor", "axes.titlecolor", "xtick.color", "ytick.color"), INK
+    ),
 }
-BOX = {"fc": "white", "ec": "none", "pad": 1, "alpha": 0.85}
-LABEL = {"ha": "right", "va": "top", "fontsize": 6.5, "bbox": BOX}
-TEXT = {"ha": "right", "va": "top", "fontsize": 8, "bbox": BOX}
-TITLE_PAD = 30  # room above the top row for (a)'s observed-wavelength axis
-DETECTED = 2.0  # the S/N above a band's steady level from which (c) fills a point
+STEPS = [1, 2, 2.5, 5, 10]  # tick steps
+TOP_PAD = 40  # points above the top row's panels for (a)'s observed wavelength
+RIGHT = 0.885  # the panels' right edge: room for (d)'s keys
+GAP = 2.0  # points: the least gap between a label and what it must not touch
+SHOWN = 8  # (a) shows at most this many spectra, those of highest predicted S/N
+DETAIL_LINES = 2  # lines of detail a header tile holds before the header grows
+# lines about one em apart in any matplotlib: 3.11 spaces them by the font's full height, earlier versions by the
+# height of its letters
+LINESPACING = 1.0 if tuple(int(part) for part in matplotlib.__version__.split(".")[:2]) >= (3, 11) else 1.2
+POINT, BAR, TRUE_LINE = {"marker": "o", "ms": 3.5}, {"lw": 0.9}, {"color": TRUTH, "ls": "--", "lw": 0.9}
 
 
 def pyplot():
@@ -47,206 +88,591 @@ def pyplot():
     return plt
 
 
-def figure(result, name=None):
-    """The figure of a result of `strider.Model.classify`, under a summary of the result: (a) the combined spectrum
-    over the spread of the spectra, with the four bands shaded; (b) the combined spectrum against the best match's
-    model spectrum; (c) each visit's brightness in the four bands against the best match's light curves fitted to it;
-    (d) every class at every redshift; (e) the class probabilities, and the redshift posterior of all classes, of SN
-    Ia and of the other classes."""
-    import torch
-
+def figure(result, name=None, steps=None, true_redshift=None, true_peak_mjd=None):
+    """The figure of a result: the header and panels (a) to (c), and with ``steps`` (`strider.Model.classify_first`)
+    panel (d), with any true values drawn in it."""
     plt = pyplot()
-    source = getattr(result, "_source", None)
-    if source is None:
+    if getattr(result, "_source", None) is None:
         raise ValueError(
             "this result has no figure: draw it from a result of Model.classify, or give classify_many "
             "a folder for plots"
         )
-    model, prepared, output = source
-    inputs = _tensors(prepared, model.device)
-    notes = [*result.warnings, *result._report_parts()[3]]
-    notes = textwrap.wrap("Warnings: " + "; ".join(notes), 105) if notes else []
-    heading = HEADING + (0.07 + NOTES * len(notes) if notes else 0.0)  # inches above the panels' titles
-    height = heading + 5.75
-    with plt.rc_context(STYLE), torch.no_grad():
-        drawn = plt.figure(figsize=(7.2, height))
-        grid = drawn.add_gridspec(
-            2, 3, height_ratios=[1, 0.95], top=1 - heading / height, bottom=0.45 / height, hspace=0.42, wspace=0.3
-        )
-        spectra, match, bands = (drawn.add_subplot(grid[0, k]) for k in range(3))
-        _visits(spectra, result, model, prepared, inputs)
-        _best_match(match, result, model, inputs)
-        _bands(bands, result, model, prepared, output)
-        _probability_map(drawn, grid[1, :2], result)
-        _probabilities(drawn, grid[1, 2], result)
-        _heading(drawn, result, name, notes, spectra.get_position().x0, bands.get_position().x1, height)
-        _tidy(drawn)
-    return drawn
+    tiles, lines = _tiles(result), _warning_lines(result)
+    grown = 0.13 * max(0, max(len(_wrapped(detail)) for *_, detail in tiles) - DETAIL_LINES)
+    heading = 2.4 + grown + 0.22 * len(lines)
+    height = heading + (5.6 if steps else 2.75)
+    hypothesis = _hypothesis(result)
+    with plt.rc_context(STYLE):
+        fig = plt.figure(figsize=(7.2, height))
+        top = 1 - heading / height
+        if steps:
+            grid = fig.add_gridspec(
+                2, 3, height_ratios=[1, 1.2], top=top, bottom=0.45 / height, right=RIGHT, hspace=0.62, wspace=0.6
+            )
+        else:
+            grid = fig.add_gridspec(1, 3, top=top, bottom=0.6 / height, right=RIGHT, wspace=0.6)
+        _spectra(fig.add_subplot(grid[0, 0]), result, hypothesis)
+        _light_curve(fig.add_subplot(grid[0, 1]), result, hypothesis)
+        _probability_map(fig, grid[0, 2], result)
+        if steps:
+            _accumulation(fig, grid[1, :], result, steps, true_redshift, true_peak_mjd)
+        _tidy(fig)
+        fig.canvas.draw()
+        box = fig.get_tightbbox(fig.canvas.get_renderer())
+        width = fig.get_figwidth()
+        _heading(fig, result, name, tiles, lines, box.x0 / width, box.x1 / width, height, grown)
+        fig.canvas.draw()
+    return fig
 
 
-HEADING, NOTES = 2.05, 0.2  # the heading's height in inches, and each line of warnings under it
-STRENGTH = {"high": "#2E7D32", "medium": "#A68A00", "low": "#B3261E"}
-TIER = {"green": STRENGTH["high"], "yellow": STRENGTH["medium"], "orange": "#D35400", "red": STRENGTH["low"]}
-EDGE = "#C9CED6"  # the heading box's edge and dividers
+def _colour(label):
+    return CLASS_COLOURS.get(label, UNNAMED)
 
 
-def _heading(fig, result, name, notes, left, right, height):
-    """The result in a box above the panels, as its report gives it: the name and model, then four tiles (class,
-    redshift, match strength, data), each a label, a value and a detail, and any warnings and checks under the box."""
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import FancyBboxPatch
+def _tone(grey):
+    """A grey, 0 black to 1 white, as the same shade between the ink and the panel face."""
+    from matplotlib.colors import to_hex, to_rgb
 
-    def y(inches):  # inches from the top of the figure, as a figure fraction
-        return 1 - inches / height
+    return to_hex((1 - grey) * np.array(to_rgb(INK)) + grey * np.array(to_rgb(FACE)))
 
+
+def _ink_on(fill):
+    """The ink or the face colour, whichever reads on a fill."""
+    from matplotlib.colors import to_rgb
+
+    r, g, b = to_rgb(fill)
+    return FACE if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.45 else _tone(0.1)
+
+
+def _tiles(result):
+    """The header's tiles, each a label, value, colour and detail: class, redshift, peak date, confidence and data."""
     ranked = result._ranked()
     (top, p), others = ranked[0], [(label, q) for label, q in ranked[1:3] if q >= 0.01]
-    low, high = result.redshift_68
-    digits = 3 if high - low < 0.05 else 2
-    best, _ = result.best_match
-    visits = len(result.visits_used)
-    count = f"{visits} visit{'s' if visits > 1 else ''}"
-    data = result._report_parts()[2].removeprefix(count).removeprefix(", ").strip()
-    tiles = [
-        ("Class", f"{_name(top)} {_percent(p)}", TIER[_tier(p)], _listed(others) or "others <1%"),
-        ("Redshift", f"{result.redshift:.{digits}f}", "black", f"68%: {low:.{digits}f}–{high:.{digits}f}"),
-        (
-            "Match",
-            result.match_strength.capitalize(),
-            STRENGTH[result.match_strength],
-            f"best {_name(best)}, next {_name(result.next_best_class)}",
-        ),
-        ("Data", count, "black", data),
+    best, following = result.best_match[0], result.next_best_class
+    if following is None:
+        against = "Only class allowed"
+    elif result.class_confidence == "not assessed" and result.flags.get("few_classes_trained"):
+        against = FEW_CLASSES.capitalize()
+    elif best != top:
+        against = f"Best match: {_name(best)}\nNext best: {_name(following)}"
+    else:
+        against = f"Next best: {_name(following)}"
+    group, level = result.group_confidence, result.class_confidence
+    if group in LEVELS and level in LEVELS and LEVELS.index(group) > LEVELS.index(level):
+        against += f"\nGroup {result.group}: {group}"
+    peak, spread = result._peak()
+    redshift, spread_z = result._redshift()
+    spectra, context = result._spectra()
+    if result.spectra_given > len(result.spectra_used):  # to fit the tile, "6 of 16" over "observed spectra"
+        spectra = spectra.removesuffix(" observed spectra")
+        context = " · ".join(filter(None, ["observed spectra", context]))
+    listed = "   ".join(f"{_name(label)} {_percent(q)}" for label, q in others)
+    return [
+        ("Class", f"{_name(top)} {_percent(p)}", TIER[_tier(p)], listed or "Others <1%"),
+        ("Redshift", redshift, INK, spread_z),
+        ("Peak date", peak[0].upper() + peak[1:], INK, spread),
+        ("Class confidence", level.capitalize(), LEVEL_COLOURS.get(level, INK), against),
+        ("Data", spectra, INK, context.replace(" · ", "\n")),
     ]
-    fig.text(left, y(0.12), name or "Transient", fontsize=12, fontweight="bold", va="top")
-    fig.text(right, y(0.15), result.model, fontsize=8, color="0.45", ha="right", va="top")
-    box_top, box_bottom = y(0.42), y(1.42)
-    fig.add_artist(
-        FancyBboxPatch(
-            (left, box_bottom),
-            right - left,
-            box_top - box_bottom,
-            boxstyle="round,pad=0,rounding_size=0.008",
-            transform=fig.transFigure,
-            fc="#F3F4F6",
-            ec=EDGE,
-            lw=0.7,
-        )
-    )
-    width = (right - left) / len(tiles)
+
+
+def _wrapped(detail):
+    """A tile's detail as its lines, each part wrapped to the tile's width."""
+    return [row for part in detail.split("\n") for row in textwrap.wrap(part, 21, break_on_hyphens=False)]
+
+
+def _warning_lines(result):
+    """The warnings and the notes under the header, as the summary gives them, wrapped."""
+    parts = [("Warnings: ", result.warnings), ("Notes: ", result._notes())]
+    return [line for head, texts in parts if texts for line in textwrap.wrap(head + "; ".join(texts), 110)]
+
+
+def _heading(fig, result, name, tiles, lines, left, right, height, grown):
+    """The header: the name after a compass star, the model, the tiles between double rules, the warnings and notes."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle
+
+    def y(inches):
+        return 1 - inches / height
+
+    renderer, to_figure = fig.canvas.get_renderer(), fig.transFigure.inverted()
+
+    def extent(text):
+        return text.get_window_extent(renderer).transformed(to_figure)
+
+    model = fig.text(right, y(0.15), result.model, fontsize=8, color=LABEL, ha="right", va="top")
+    title = str(name or "Transient")
+    text = fig.text((left + right) / 2, y(0.3), title, fontsize=12, fontweight="bold", va="baseline", ha="center")
+    while extent(text).x1 > extent(model).x0 - 0.1 / fig.get_figwidth() and len(title) > 8:
+        title = title[:-2] + "…"  # a long name stops short of the model's
+        text.set_text(title)
+    _compass(fig, extent(text).x0 - 0.2 / fig.get_figwidth(), y(0.245), 0.105)
+    bottom = 1.42 + grown
+    band = Rectangle((left, y(bottom)), right - left, y(0.42) - y(bottom), transform=fig.transFigure, fc=BAND, lw=0)
+    fig.add_artist(band)
+    for at, width in RULES:
+        at = at + grown if at > 1 else at
+        fig.add_artist(Line2D([left, right], [y(at)] * 2, transform=fig.transFigure, color=INK, lw=width))
+    span = (right - left) / len(tiles)
     for n, (label, value, colour, detail) in enumerate(tiles):
-        x = left + n * width + 0.018
-        if n:
-            fig.add_artist(Line2D([x - 0.018] * 2, [y(0.55), y(1.29)], transform=fig.transFigure, color=EDGE, lw=0.6))
-        fig.text(x, y(0.52), label, fontsize=8, color="0.4", va="top")
-        fig.text(x, y(0.72), value, fontsize=15, fontweight="bold", color=colour, va="top")
-        fig.text(x, y(1.07), "\n".join(textwrap.wrap(detail, 26)), fontsize=8, color="0.3", va="top", linespacing=1.2)
-    if notes:
-        fig.text(left, y(1.52), "\n".join(notes), fontsize=8.5, color=STRENGTH["medium"], va="top", linespacing=1.4)
+        x = left + n * span + 0.014
+        fig.text(x, y(0.52), _small_caps(label), fontsize=6.5, color=LABEL, va="top")
+        fig.text(x, y(0.72), value, fontsize=12.5, fontweight="bold", color=colour, va="top")
+        fig.text(x, y(1.07), "\n".join(_wrapped(detail)), fontsize=7.5, color=DETAIL, va="top", linespacing=LINESPACING)
+    for k, line in enumerate(lines):
+        fig.text(left, y(bottom + 0.1 + 0.22 * k), line, fontsize=8.5, color=LEVEL_COLOURS["low"], va="top")
 
 
-def _listed(classes):
-    return "   ".join(f"{_name(label)} {_percent(q)}" for label, q in classes)
+def _title(ax, text, pad):
+    ax.set_title(_small_caps(text), loc="left", pad=pad, fontsize=8.5, fontweight="bold", linespacing=LINESPACING)
 
 
-def accumulation(results, rows="binary", true_redshift=None, name=None):
-    """The figure of `strider.Model.plot_accumulation`: a column for each result of `strider.Model.classify_first`,
-    with the combined spectrum and its S/N; SN Ia and the other classes summed (``rows="binary"``), or the classes
-    named in ``rows``, at every redshift, relative to the most probable; and the redshift posterior of SN Ia and of
-    the other classes, with P(Ia) and the main redshift."""
+def _small_caps(text, track=0.06):
+    """Letter-spaced capitals, class names as written and line breaks kept."""
+    letter, word = (rf"$\hspace{{{em}}}$" for em in (track, 3 * track))
+    names = {part for label in CLASS_COLOURS for part in _name(label).split()}
+    return "\n".join(
+        f" {word}".join(w if w in names else letter.join(w.upper()) for w in line.split()) for line in text.split("\n")
+    )
+
+
+def _compass(fig, x, y, size):
+    """An eight-point compass star centred at (x, y), in figure fractions, ``size`` inches to a long point's tip."""
+    from matplotlib.patches import Polygon
+
+    w, h = fig.get_size_inches()
+
+    def at(r, angle):
+        return x + size * r * np.cos(angle) / w, y + size * r * np.sin(angle) / h
+
+    points = [(np.pi / 4 * (2 * k + 1), 0.58, 0.16) for k in range(4)] + [(np.pi / 2 * k, 1.0, 0.2) for k in range(4)]
+    for angle, tip, shoulder in points:
+        for side, fill in ((1, INK), (-1, BAND)):
+            corners = [at(0, 0), at(tip, angle), at(shoulder, angle + side * np.pi / 4)]
+            fig.add_artist(Polygon(corners, transform=fig.transFigure, fc=fill, ec=INK, lw=0.4, joinstyle="miter"))
+
+
+def _hypothesis(result):
+    """The joint spectral fit's best hypothesis under B for the top class where the derived outputs are read: each
+    spectrum's predicted flux, colour terms at their posterior mean, and its own brightness on the template with its
+    error. None if the fit has none."""
     import torch
-    from matplotlib.ticker import MaxNLocator
-    from matplotlib.transforms import offset_copy
 
-    plt = pyplot()
-    columns = len(results)
-    rows_shown = 2 if rows == "binary" else len(rows)
-    height = 0.9 + 0.9 * (2.65 + max(0.7, 0.16 * rows_shown))
-    with plt.rc_context(STYLE), torch.no_grad():
-        drawn = plt.figure(figsize=(1.4 + 1.05 * columns, height))
-        grid = drawn.add_gridspec(
-            4,
-            columns + 1,
-            width_ratios=[1] * columns + [0.06],
-            height_ratios=[0.9, 0.45, max(0.7, 0.16 * rows_shown), 1.3],
-            top=1 - 0.45 / height,
-            bottom=0.45 / height,
-            hspace=0.06,
-            wspace=0.12,
+    from .spectral_fit import TRIAL_PHASES, _numpy
+
+    model, found, output = result._source
+    fit, top = output["fit"], list(result.class_probabilities).index(result.top_class)
+    if fit is None or result.derived_redshift is None:
+        return None
+    joint = model.joint_fit
+    cell = int(np.argmin(np.abs(joint.grid - result.derived_redshift)))
+    if fit.template[1, top, cell] < 0:
+        return None
+    prepared = joint.prepare(found.mjd, found.flux, found.error)
+    key, first_phase = int(fit.template[1, top, cell]), float(fit.peak_phase[1, top, cell])
+    date = int(np.argmin(np.abs(TRIAL_PHASES - first_phase)))
+    z = float(joint.grid[cell])
+    weights, phases = joint._phase_weights(prepared.dt, torch.tensor([1 + z], dtype=joint.dtype, device=joint.device))
+    w, phase = _numpy(weights[0, date]), _numpy(phases[0, date])
+    knots, keys = len(joint.centres), len(joint.keys)
+    mu = _numpy(joint._mu[cell][:, joint._src]).reshape(-1, knots, keys)[:, :, key]
+    nu = _numpy(joint._nu[cell]).reshape(knots, keys)[:, key]
+    light = _numpy(joint._light(top, slice(cell, cell + 1), phases)[0, date])
+    y, ok = prepared.y, prepared.ok
+    template = (w * nu) @ mu.T / prepared.w  # in units of the errors, as y is, at unit light-curve brightness
+    used = ok * (template != 0)
+    q = (used * template**2).sum(1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        brightness = np.where(q > 0, (used * template * y).sum(1) / q, np.nan)
+        error = np.where(q > 0, 1 / np.sqrt(q), np.nan)
+    shape = template * light[:, None]
+    scale = max(np.sum(used * shape * y) / max(np.sum(used * shape**2), 1e-300), 0.0)
+    predicted = scale * shape
+    for v in range(len(predicted)):
+        terms = np.stack([predicted[v] * joint._x, predicted[v] * joint._p2], 1) * used[v][:, None]
+        if np.any(terms):
+            normal = terms.T @ terms + np.eye(2) / joint.colour**2
+            predicted[v] += terms @ np.linalg.solve(normal, terms.T @ (y[v] - predicted[v]))
+    sigma = joint.profile[None] * prepared.w
+    derived = model.derived
+    return {
+        "class": result.top_class,
+        "z": z,
+        "fit_peak": float(found.mjd[prepared.anchor]) - first_phase * (1 + z),
+        "flux": np.asarray(found.flux, np.float64),
+        "sigma": np.where(ok > 0, sigma, np.nan),
+        "ok": ok > 0,
+        "model": np.where(shape != 0, predicted * sigma, np.nan),
+        "phase": phase,
+        "brightness": brightness,
+        "error": error,
+        "curve_at": scale * light,
+        "days": derived.days,
+        "curve": scale * _numpy(joint._curve[top, cell]),  # in the fit's units, as curve_at is
+        "spread": derived.spread[top, cell],
+    }
+
+
+def _why_not(result):
+    return "the joint fit failed" if result.flags.get("fit_failed") else f"no template for {_name(result.top_class)}"
+
+
+def _spectra(ax, result, hypothesis):
+    """(a) The spectra in the rest frame, earliest at the top, against the best class's template at each spectrum's
+    phase, each scaled to the template's peak; at most `SHOWN`, those the template predicts brightest."""
+    if hypothesis is None:
+        _, found, _ = result._source
+        flux, error = np.asarray(found.flux, np.float64), np.asarray(found.error, np.float64)
+        ok = np.isfinite(flux) & np.isfinite(error) & (np.nan_to_num(error) > 0)
+        sigma, model, z = np.where(ok, error, np.nan), np.full_like(flux, np.nan), result.redshift
+        power = np.sqrt(np.nansum((flux / sigma) ** 2, 1))
+    else:
+        flux, sigma, model, ok, z = (hypothesis[k] for k in ("flux", "sigma", "model", "ok", "z"))
+        power = np.sqrt(np.nansum((model / sigma) ** 2, 1))
+    rest, step = ROWS / (1 + z) / 1e4, 1.25
+    shown = np.sort(np.argsort(-power, kind="stable")[:SHOWN])
+    n = len(shown)
+    phases = result.phase if result.phase is not None else (hypothesis or {}).get("phase")
+    for row, j in enumerate(shown):
+        on = ok[j]
+        shown_flux = model[j] if np.isfinite(model[j]).any() else flux[j][on]
+        unit = (np.nanmax(np.abs(shown_flux)) if shown_flux.size else 0.0) or 1.0  # 1 if all 0, as at zero brightness
+        base = step * (n - 1 - row)
+        values = (flux[j] - sigma[j], flux[j] + sigma[j], flux[j])
+        low, high, line = (base + np.clip(v / unit, -0.6, 1.6) for v in values)
+        ax.fill_between(rest[on], low[on], high[on], color=_tone(0.88), lw=0)
+        ax.plot(rest[on], line[on], color=_tone(0.5), lw=0.5)
+        if hypothesis is not None:
+            ax.plot(rest, base + model[j] / unit, color=_colour(hypothesis["class"]), lw=0.9)
+        if phases is not None and np.isfinite(phases[j]):
+            ax.annotate(
+                f"{phases[j]:+.0f} d".replace("-", "−"),
+                (1, base + 0.3),
+                xycoords=ax.get_yaxis_transform(),
+                xytext=(3, 0),
+                textcoords="offset points",
+                fontsize=6.5,
+                va="center",
+                color=_tone(0.3),
+            )
+    if hypothesis is None:
+        note = [f"Spectra at z = {z:.2f}:", _why_not(result)]
+    else:
+        note = [f"{_name(hypothesis['class'])} at z = {z:.2f}"]
+    if n < len(flux):
+        note.append(f"{n} of {len(flux)} spectra shown")
+    ax.set(xlim=(rest[0], rest[-1]), ylim=(-0.8, step * (n - 1) + 1.9 + 1.05 * len(note)), yticks=[])
+    ax.set_xlabel(r"Rest-frame wavelength ($\mu$m)")
+    span = rest[-1] - rest[0]  # ticks every 0.1 µm where they fit, so the main lines are easy to place
+    tick = next((s for s in (0.1, 0.2, 0.25, 0.5) if span / s <= 5.5), 1.0)
+    ax.set_xticks(np.arange(np.ceil(rest[0] / tick - 1e-9) * tick, rest[-1] + 1e-9, tick))
+    ax.annotate(
+        "\n".join(note),
+        (0, 1),
+        xycoords="axes fraction",
+        xytext=(3, -3),
+        textcoords="offset points",
+        ha="left",
+        va="top",
+        fontsize=6.5,
+        color=_tone(0.2),
+        linespacing=LINESPACING,
+    )
+    observed = ax.secondary_xaxis("top", functions=(lambda x: x * (1 + z), lambda x: x / (1 + z)))
+    observed.set_xlabel(r"Observed wavelength ($\mu$m)", labelpad=6)
+    observed.set_xticks([1.0, 1.5])
+    _title(ax, "(a) Spectra and\nbest-fitting template", TOP_PAD)
+
+
+def _light_curve(ax, result, hypothesis):
+    """(b) Each spectrum's brightness on the best template against the class's light curve with its 3σ spread, in
+    days from the peak date; a point is open where poorly measured and ringed more than 3σ from the curve."""
+    from matplotlib.lines import Line2D
+
+    _title(ax, "(b) Light curve", TOP_PAD)
+    if hypothesis is None:
+        reason = f"No light curve:\n{_why_not(result)}"
+        ax.text(0.5, 0.5, reason, transform=ax.transAxes, ha="center", va="center", linespacing=LINESPACING)
+        ax.set(xticks=[], yticks=[])
+        return
+    h = hypothesis
+    _, found, _ = result._source
+    peak = result.peak_mjd if result.peak_mjd is not None else h["fit_peak"]
+    unit = h["curve"].max() if h["curve"].max() > 0 else 1.0
+    days = found.mjd - peak
+    if result.peak_mjd is not None:
+        ax.axvspan(-result.peak_mjd_err_low, result.peak_mjd_err_high, color=_tone(0.88), lw=0, zorder=-10)
+        ax.axvline(0, color=_tone(0.25), lw=0.7, ls="--")
+    ax.axhline(0, color=_tone(0.53), lw=0.5, zorder=-5)
+    line, along = _colour(h["class"]), h["days"] * (1 + h["z"]) + h["fit_peak"] - peak
+    width = 3 * np.sqrt(h["spread"])
+    ax.plot(along, h["curve"] / unit, color=line, lw=1)
+    low, high = h["curve"] * (1 - width) / unit, h["curve"] * (1 + width) / unit
+    ax.fill_between(along, low, high, color=line, alpha=0.15, lw=0)
+    a, sa, expected = h["brightness"], h["error"], h["curve_at"]
+    inside = (h["phase"] >= h["days"][0]) & (h["phase"] <= h["days"][-1])
+    spread = np.where(inside, np.interp(h["phase"], h["days"], h["spread"]), 0.0)
+    seen = np.isfinite(a)
+    loose = seen & ((sa >= np.abs(a)) | (a <= 0))
+    with np.errstate(invalid="ignore"):
+        far = seen & (expected > 0) & (np.abs(a - expected) > 3 * np.sqrt(sa**2 + spread * expected**2))
+    for these, fill in ((seen & ~loose, _tone(0.25)), (loose, FACE)):
+        ax.errorbar(
+            days[these],
+            a[these] / unit,
+            sa[these] / unit,
+            fmt="o",
+            ms=3,
+            mfc=fill,
+            mec=_tone(0.25),
+            mew=0.7,
+            color=_tone(0.25),
+            elinewidth=0.6,
+            capsize=0,
         )
-        redshifts = _cell_edges(next(iter(results.values())).redshift_grid)[[0, -1]]
-        ticks = MaxNLocator(4, steps=[1, 2, 2.5, 5, 10]).tick_values(*redshifts)
-        ticks = ticks[(ticks >= redshifts[0]) & (ticks <= redshifts[1])]
-        inner = ticks[:-1] if redshifts[1] - ticks[-1] < 0.02 * np.ptp(redshifts) else ticks  # no two labels touching
-        handles = {}
-        for column, (k, result) in enumerate(results.items()):
-            model, prepared, _ = result._source
-            spectrum = drawn.add_subplot(grid[0, column])
-            shown, norm = _combined(model, _tensors(prepared, model.device))
-            wavelength = model.package.wavelength_grid / 1e4
-            finite = np.isfinite(shown)
-            spectrum.plot(wavelength, shown / norm, color=BLUE, lw=0.6)
-            spectrum.set_xlim(*(wavelength[finite] if finite.any() else wavelength)[[0, -1]])
-            spectrum.set_ylim(min(-0.2, np.nanpercentile(shown / norm, 1) - 0.2) if finite.any() else -0.2, 1.5)
-            spectrum.set_yticks([])
-            spectrum.xaxis.set_major_locator(MaxNLocator(3, steps=[1, 2, 2.5, 5, 10]))
-            spectrum.tick_params(axis="x", labelsize=6, pad=1.5)
-            spectrum.set_title(f"{k} spectr{'um' if k == 1 else 'a'}")
-            if np.isfinite(result.signal_to_noise):
-                text = f"S/N {max(result.signal_to_noise, 0.0):.1f}"
-                spectrum.text(0.96, 0.92, text, transform=spectrum.transAxes, **LABEL)
-
-            names, values = list(result.class_probabilities), _joint(result)
-            if rows == "binary":
-                names, values = ["SN Ia", "Other"], _ia_and_other(values, names)
-            else:
-                values = values[[names.index(row) for row in rows]]
-                names = ["SN Ia" if row == "Ia" else row for row in rows]
-            ax = drawn.add_subplot(grid[2, column])
-            mesh = _map(ax, result, names, values)
-            ax.tick_params(axis="x", labelbottom=False, length=0)
-            ax.tick_params(axis="y", labelleft=column == 0)
-            if true_redshift is not None:
-                above = offset_copy(ax.get_xaxis_transform(), drawn, y=3.0, units="points")
-                ax.plot(true_redshift, 1.0, "v", ms=4.5, color=GREEN, transform=above, clip_on=False)
-
-            ax = drawn.add_subplot(grid[3, column], sharex=ax)
-            total = result.redshift_posterior / result.redshift_cell_widths
-            handles["All classes"] = ax.fill_between(result.redshift_grid, total, color="0.85", lw=0)
-            for part, colour, label in zip(_redshift_parts(result), (BLUE, ORANGE), ("SN Ia", "Other")):
-                if part.any():
-                    (handles[label],) = ax.plot(result.redshift_grid, part, color=colour, lw=0.8)
-            if true_redshift is not None:
-                ax.axvline(true_redshift, color=GREEN, ls=":", lw=0.8)
-            ax.set_xlim(*redshifts)
-            ax.set_xticks(ticks if column == columns - 1 else inner)
-            ax.set_ylim(0, 1.5 * max(total.max(), 1e-300))
-            ax.set_yticks([])
-            text = rf"$P(\mathrm{{Ia}}) = {result.p_ia:.2f}$" + "\n" + rf"$z = {result.redshift:.2f}$"
-            ax.text(0.96, 0.93, text, transform=ax.transAxes, linespacing=1.3, **LABEL)
-            if column == 0:
-                spectrum.set_ylabel("Combined")
-                ax.set_ylabel("$P(z)$")
-                left = spectrum
-        order = [label for label in ("All classes", "SN Ia", "Other") if label in handles]
+    ring = {"ls": "none", "marker": "o", "ms": 6.5, "mfc": "none", "mec": RING, "mew": 1}
+    if far.any():
+        ax.plot(days[far], a[far] / unit, **ring)
+    firm = seen & ~loose
+    top = np.nanmax(np.r_[1.0, (a[firm] + sa[firm]) / unit]) if firm.any() else 1.0
+    ax.set(
+        xlim=(min(days.min(), 0) - 8, max(days.max(), 30) + 12),
+        ylim=(-0.3, min(max(1.35, 1.15 * top), 2.5)),
+        xlabel="Days from peak (observer frame)",
+        ylabel="Relative brightness",
+    )
+    _inner_ticks(ax, top=True)
+    named = f"{_name(h['class'])} light curve"
+    keys = []
+    for corner, side in ((1, "right"), (0, "left")):  # a corner clear of the data, else the key above the panel
+        label = ax.annotate(
+            named,
+            (corner, 1),
+            xycoords="axes fraction",
+            xytext=(3 - 6 * corner, -3),
+            textcoords="offset points",
+            ha=side,
+            va="top",
+            fontsize=6.5,
+            color=_tone(0.2),
+        )
+        if _clear(ax, label):
+            break
+        label.remove()
+    else:
+        keys.append((Line2D([], [], color=line, lw=1), named))
+    if far.any():
+        count = int(far.sum())
+        keys.append((Line2D([], [], **ring), f"{count} spectr{'a' if count > 1 else 'um'} far from the light curve"))
+    if keys:
         ax.legend(
-            [handles[label] for label in order],
-            order,
-            loc="center left",
-            bbox_to_anchor=(1.02, 0.5),
-            fontsize=6,
+            *zip(*keys),
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.0),
+            fontsize=7,
             frameon=False,
             handlelength=1.2,
+            handletextpad=0.4,
+            borderaxespad=0.5,
         )
-        drawn.colorbar(mesh, cax=drawn.add_subplot(grid[2, -1])).ax.tick_params(labelsize=6)
-        middle = 0.5 * (left.get_position().x0 + spectrum.get_position().x1)
-        for above, label in ((spectrum, r"Observed wavelength ($\mu$m)"), (ax, "Redshift")):
-            below = offset_copy(drawn.transFigure, drawn, y=-15.0, units="points")
-            drawn.text(middle, above.get_position().y0, label, transform=below, ha="center", va="top")
-        if name:
-            drawn.suptitle(str(name), x=0.06, ha="left", y=1.0, fontsize=9.5)
-        _tidy(drawn)
-    return drawn
+
+
+def _joint(result):
+    """(classes, redshifts) the probability of each class and redshift."""
+    probability = np.array(list(result.class_probabilities.values()))[:, None]
+    return np.nan_to_num(result.class_redshift_posterior) * probability
+
+
+def _probability_map(fig, spec, result):
+    """(c) Every class at every redshift, relative to the most probable class and redshift on a log scale from 10⁻⁴,
+    the main redshift ringed."""
+    from matplotlib.colors import LogNorm
+
+    values = _joint(result)
+    classes = list(result.class_probabilities)
+    sub = spec.subgridspec(1, 3, width_ratios=[1, 0.025, 0.12], wspace=0.03)
+    ax = fig.add_subplot(sub[0])
+    edges = _cell_edges(result.redshift_grid)
+    mesh = ax.pcolormesh(
+        edges,
+        np.arange(len(classes) + 1) - 0.5,
+        np.clip(values / max(values.max(), 1e-300), 1e-4, 1.0),
+        cmap="cmr.ember",
+        norm=LogNorm(1e-4, 1.0),
+        shading="flat",
+        rasterized=True,
+    )
+    shown = np.flatnonzero((values >= 1e-4 * values.max()).any(0)) if values.max() > 0 else []
+    if len(shown):
+        low, high = edges[shown[0]], edges[shown[-1] + 1]
+        margin = max(0.1, 0.1 * (high - low))
+        ax.set_xlim(max(edges[0], low - margin), min(edges[-1], high + margin))
+    ax.set_ylim(len(classes) - 0.5, -0.5)
+    ax.set_yticks(range(len(classes)), classes, fontsize=6)
+    ax.tick_params(axis="y", length=0)
+    cell = int(np.abs(result.redshift_grid - result.redshift).argmin())
+    ring = {"ms": 9, "mfc": "none", "mec": "white", "mew": 1.6, "clip_on": False}
+    ax.plot(result.redshift, int(np.argmax(values[:, cell])), "o", **ring)
+    ax.set_xlabel("Redshift")
+    _title(ax, "(c) Probability of each\nclass and redshift", TOP_PAD)
+    bar = fig.colorbar(mesh, cax=fig.add_subplot(sub[1]))
+    bar.ax.tick_params(labelsize=7)
+    bar.set_label("Relative probability", fontsize=8)
+
+
+def _accumulation(fig, spec, result, steps, true_redshift, true_peak_mjd):
+    """(d) After each set of first spectra, on one time axis: the stacked probabilities of the final three most likely
+    classes and the others, the redshift and the peak date, any true values dashed."""
+    from matplotlib.legend_handler import HandlerTuple
+    from matplotlib.lines import Line2D
+
+    counts = sorted(steps)
+    results = [steps[k] for k in counts]
+    first = result.spectrum_mjd[0]
+    t = np.array([r.spectrum_mjd[-1] - first for r in results])
+    gap = np.median(np.diff(t)) if len(t) > 1 else 10.0
+    edges = np.r_[t, t[-1] + max(gap, 5.0)]
+    xlim = (edges[0] - 0.015 * (edges[-1] - edges[0]), edges[-1])
+    rows = spec.subgridspec(3, 1, hspace=0)
+    ax = [fig.add_subplot(rows[0])]
+    ax += [fig.add_subplot(rows[j], sharex=ax[0]) for j in (1, 2)]
+
+    classes = list(result.class_probabilities)
+    probabilities = np.array([[r.class_probabilities[c] for c in classes] for r in results])
+    order = list(np.argsort(-probabilities[-1], kind="stable")[:3])
+    parts = [probabilities[:, k] for k in order] + [1 - probabilities[:, order].sum(1)]
+    x = np.repeat(edges, 2)[1:-1]
+    ax[0].set(xlim=xlim, ylim=(0, 1))
+    base = np.zeros(len(t))
+    for part, label in zip(parts, [classes[k] for k in order] + [None]):
+        height = np.clip(part, 0, 1)
+        fill = OTHERS if label is None else _colour(label)
+        name = "Other classes" if label is None else _name(label)
+        ax[0].fill_between(x, np.repeat(base, 2), np.repeat(base + height, 2), color=fill, ec=FACE, lw=0.6, label=name)
+        if label is not None and height[-1] >= 0.12:
+            end = edges[-1] - 0.01 * (edges[-1] - edges[0])
+            text = ax[0].text(end, base[-1] + height[-1] / 2, name, fontsize=6.5, ha="right", va="center")
+            text.set_color(_ink_on(fill))
+            if not _inside(ax[0], text, base, base + height, edges):
+                text.remove()
+        base = base + height
+    ax[0].set_ylabel("Class\nprobability", fontsize=8, linespacing=LINESPACING)
+    sure = np.flatnonzero(probabilities[:, classes.index(result.top_class)] >= 0.9)
+    if len(sure):
+        k = sure[0]
+        exact = counts[k] == 1 or (k > 0 and counts[k - 1] == counts[k] - 1)
+        number = results[k].spectra_used[-1] + 1  # the latest spectrum by then, by its number in the input
+        ax[0].plot(t[k], 1.0, "v", ms=5, color=_tone(0.0), clip_on=False, zorder=5)
+        ax[0].set_title(
+            f"$\\blacktriangledown$ {_name(result.top_class)} probability reaches 90% "
+            f"{'at' if exact else 'by'} spectrum {number}",
+            loc="right",
+            fontsize=7.5,
+        )
+    key = {"loc": "upper left", "bbox_to_anchor": (1.01, 1.0), "fontsize": 7, "frameon": False, "borderaxespad": 0}
+    ax[0].legend(handlelength=1, **key)
+
+    redshifts = np.array([r.redshift for r in results])
+    ranges = np.array([(r.redshift - r.redshift_err_low, r.redshift + r.redshift_err_high) for r in results])
+    _estimates(ax[1], t, redshifts, ranges, true_redshift, 0.05, REDSHIFT, floor=0.0)
+    ax[1].set_ylabel("Redshift", fontsize=8)
+    peaks = np.array([np.nan if r.peak_mjd is None else r.peak_mjd - first for r in results])
+    spans = np.array(
+        [
+            (np.nan, np.nan) if r.peak_mjd is None else (p - r.peak_mjd_err_low, p + r.peak_mjd_err_high)
+            for r, p in zip(results, peaks)
+        ]
+    )
+    _estimates(ax[2], t, peaks, spans, None if true_peak_mjd is None else true_peak_mjd - first, 3.0, PEAK)
+    ax[2].set_ylabel("Day of peak", fontsize=8)
+    ax[2].set(xlim=xlim, xlabel="Days since first spectrum")
+    every = np.asarray(result.spectrum_mjd) - first
+    marks = ax[2].get_xaxis_transform()
+    ax[2].plot(every, np.zeros(len(every)), "|", ms=5, color=_tone(0.35), transform=marks, clip_on=False)
+
+    def pair(**style):
+        return tuple(Line2D([], [], ls="none", color=c, **style) for c in (REDSHIFT, PEAK))
+
+    keys, labels = [pair(**POINT), pair(marker="|", ms=9, mew=BAR["lw"], alpha=0.4)], ["Best estimate", "Uncertainty"]
+    if true_redshift is not None or true_peak_mjd is not None:
+        keys, labels = [*keys, Line2D([], [], **TRUE_LINE)], [*labels, "True value"]
+    ax[1].legend(keys, labels, handler_map={tuple: HandlerTuple(ndivide=None, pad=0.3)}, handlelength=1.6, **key)
+    fig.align_ylabels(ax)
+    for row in ax[:2]:
+        row.tick_params(axis="x", labelbottom=False, length=0)
+    above = ax[0].twiny()
+    marked = sorted({int(round(i)) for i in np.linspace(0, len(counts) - 1, min(len(counts), 5))})
+    above.set(xlim=ax[0].get_xlim(), xticks=[t[i] for i in marked])
+    above.set_xticklabels([str(counts[i]) for i in marked], fontsize=7)
+    above.set_xlabel("Number of spectra", fontsize=8, labelpad=5)
+    for row, crowded in zip(ax, ({"bottom": True}, {"bottom": True, "top": True}, {"top": True})):
+        _inner_ticks(row, **crowded)
+    _title(ax[0], "(d) Accumulation of spectra", 32)
+
+
+def _estimates(ax, x, best, band, truth, least, colour, floor=-np.inf):
+    """A row of (d): each estimate with its uncertainty as a faded bar. The view holds every point, the truth and bars
+    up to 3 times the median half-width, with a margin of at least ``least``; a longer bar runs off the edge."""
+    known = np.isfinite(best)
+    if not known.any():
+        ax.text(0.5, 0.5, "Not measured", transform=ax.transAxes, ha="center", va="center", fontsize=7)
+        return
+    half = (band[:, 1] - band[:, 0]) / 2
+    typical = known & (half <= 3 * np.nanmedian(half))
+    view = np.r_[best[known], band[typical].ravel(), [] if truth is None else [truth]]
+    lo, hi = view.min(), view.max()
+    pad = max(least, 0.1 * (hi - lo))
+    ax.vlines(x[known], band[known, 0], band[known, 1], color=colour, alpha=0.4, zorder=3, **BAR)
+    ax.plot(x[known], best[known], ls="none", color=colour, zorder=4, **POINT)
+    if truth is not None:
+        ax.axhline(truth, zorder=2, **TRUE_LINE)
+    ax.set_ylim(max(floor, lo - pad), hi + pad)
+
+
+def _inside(ax, text, low, high, edges):
+    """Whether a drawn text lies `GAP` inside the band ``low`` to ``high`` (per column between ``edges``)."""
+    box = text.get_window_extent(ax.figure.canvas.get_renderer()).padded(GAP / 2 * ax.figure.dpi / 72)
+    box = box.transformed(ax.transData.inverted())
+    under = (edges[1:] > box.x0) & (edges[:-1] < box.x1)
+    return bool((low[under] <= box.y0).all() and (high[under] >= box.y1).all())
+
+
+def _clear(ax, text):
+    """Whether a text in a panel keeps `GAP` points clear of the panel's lines, markers, bars and fills."""
+    from matplotlib.path import Path
+
+    renderer = ax.figure.canvas.get_renderer()
+    box = text.get_window_extent(renderer).padded(GAP / 2 * ax.figure.dpi / 72)
+    for artist in (*ax.lines, *ax.collections, *ax.patches):
+        if artist is text or not artist.get_visible():
+            continue
+        if hasattr(artist, "get_xydata"):
+            xy = artist.get_transform().transform(artist.get_xydata())
+            reach = artist.get_markersize() * ax.figure.dpi / 144 if artist.get_marker() not in ("None", "", " ") else 0
+            inside = (np.abs(xy[:, 0] - box.x0 - box.width / 2) < box.width / 2 + reach) & (
+                np.abs(xy[:, 1] - box.y0 - box.height / 2) < box.height / 2 + reach
+            )
+            if reach and inside.any():
+                return False
+            finite = xy[np.isfinite(xy).all(1)]
+            if artist.get_linestyle() not in ("None", "", " ") and len(finite) > 1:
+                if Path(finite).intersects_bbox(box, filled=False):
+                    return False
+            continue
+        paths = artist.get_paths() if hasattr(artist, "get_paths") else [artist.get_path()]
+        if any(artist.get_transform().transform_path(path).intersects_bbox(box, filled=False) for path in paths):
+            return False
+    return True
+
+
+def _inner_ticks(ax, bottom=False, top=False, clear=7):
+    """At most five y ticks in view, none within ``clear`` points of a crowded edge, so their labels stay off it."""
+    from matplotlib.ticker import MaxNLocator
+
+    lo, hi = ax.get_ylim()
+    pad = clear / 72 / (ax.get_position().height * ax.figure.get_figheight()) * (hi - lo)
+    ticks = MaxNLocator(5, steps=STEPS).tick_values(lo, hi)
+    ax.set_yticks(ticks[(ticks >= lo + (pad if bottom else 0)) & (ticks <= hi - (pad if top else 0))])
 
 
 def _tidy(fig):
@@ -256,352 +682,5 @@ def _tidy(fig):
     for ax in fig.axes:
         for axis in (ax.xaxis, ax.yaxis):
             if axis.get_scale() == "linear" and type(axis.get_major_locator()) is AutoLocator:
-                axis.set_major_locator(MaxNLocator(5, steps=[1, 2, 2.5, 5, 10]))
+                axis.set_major_locator(MaxNLocator(5, steps=STEPS))
         ax.minorticks_off()
-
-
-def _tensors(prepared, device):
-    return list(network_inputs(prepared, device))
-
-
-def _numpy(tensor):
-    return tensor.detach().cpu().numpy()
-
-
-def _coadd(inputs):
-    from .network.coadd import inverse_variance_coadd
-
-    return inverse_variance_coadd(*inputs[:4])
-
-
-def _measured(model, inputs):
-    """The combined spectrum, its error, and the pixels to show: measured by a visit, away from the tapered ends, and
-    with an error at most ten times the median there (pixels of larger error carry almost no weight)."""
-    coadd, error, covered = (np.squeeze(_numpy(value)).astype(np.float64) for value in _coadd(inputs))
-    keep = (covered > 0) & (np.squeeze(_numpy(model.network.matching_weight)) > 0.5)
-    if keep.any():
-        keep &= error <= 10.0 * np.median(error[keep])
-    return coadd, error, keep
-
-
-def _combined(model, inputs):
-    """The combined spectrum, NaN where it is not shown (`_measured`), and its 98th percentile."""
-    coadd, _, keep = _measured(model, inputs)
-    shown = np.where(keep, coadd, np.nan)
-    return shown, np.nanpercentile(np.abs(shown), 98) if keep.any() else 1.0
-
-
-def _smooth(values, use, sigma):
-    """``values`` smoothed over the pixels ``use`` marks, with a Gaussian of ``sigma`` pixels."""
-    from scipy.ndimage import gaussian_filter1d
-
-    return gaussian_filter1d(np.where(use, values, 0.0), sigma) / np.maximum(gaussian_filter1d(use * 1.0, sigma), 1e-3)
-
-
-def _shown(model, inputs):
-    """The combined spectrum, lightly smoothed, where it is shown (`_measured`), its error, the pixels shown, and its
-    97th percentile there."""
-    coadd, error, keep = _measured(model, inputs)
-    shown = np.where(keep, _smooth(coadd, keep, 2), np.nan)
-    unit = np.nanpercentile(shown, 97) if keep.any() else 1.0
-    return shown, error, keep, unit if unit > 0 else 1.0
-
-
-def _fill_height(ax, line, *whole):
-    """Fit the y-axis to the spectrum ``line`` and the ``whole`` curves, from zero or just below the line's lowest 2%
-    (deeper noise runs off the panel) and the whole curves' lowest point, to room for the labels above 1."""
-    line = np.ravel(line)[np.isfinite(np.ravel(line))]
-    lows = [np.percentile(line, 2)] if line.size else []
-    lows += [np.nanmin(curve) for curve in whole if np.isfinite(curve).any()]
-    ax.set_ylim(min(0.0, *lows) - 0.08, 1.3)
-
-
-def _visits(ax, result, model, prepared, inputs):
-    """(a) the combined spectrum over the 16-84% range of the spectra, each smoothed and scaled to the combined
-    spectrum's total flux where both measure it, in rest wavelength at the main redshift, with the four bands shaded
-    and the observed wavelength on top."""
-    from matplotlib.ticker import MaxNLocator
-
-    shown, _, keep, unit = _shown(model, inputs)
-    z = result.redshift
-    rest = model.package.wavelength_grid / (1.0 + z) / 1e4
-    for colour, low, high in zip(BANDS, EDGES[:-1], EDGES[1:]):
-        ax.axvspan(low / (1.0 + z) / 1e4, high / (1.0 + z) / 1e4, color=colour, alpha=0.1, lw=0, zorder=0)
-    count, low = len(prepared.flux), np.nan
-    if count > 1:
-        low, high = _spread(prepared, shown, keep, unit)
-        ax.fill_between(rest, low, high, color="0.75", lw=0, alpha=0.6)
-        ax.text(0.97, 0.87, f"{count} spectra: 16–84%", transform=ax.transAxes, color="0.45", **TEXT)
-    ax.plot(rest, shown / unit, color=BLUE, lw=1.0)
-    ax.text(0.97, 0.95, _line_name(result), transform=ax.transAxes, color=BLUE, **TEXT)
-    ax.set_xlim(*(rest[keep] if keep.any() else rest)[[0, -1]])
-    _fill_height(ax, shown / unit)
-    ax.set_yticks([])
-    ax.set_xlabel(f"Rest wavelength at z = {z:.2f} ($\\mu$m)")
-    observed = ax.secondary_xaxis("top", functions=(lambda x: x * (1.0 + z), lambda x: x / (1.0 + z)))
-    observed.set_xlabel(r"Observed ($\mu$m)", labelpad=3)
-    observed.xaxis.set_major_locator(MaxNLocator(4, steps=[1, 2, 2.5, 5, 10]))
-    ax.set_title("(a) Spectra", loc="left", pad=TITLE_PAD)
-
-
-def _spread(prepared, shown, keep, unit):
-    """The 16th and 84th percentiles, at each pixel, of the spectra, each smoothed and scaled to the combined spectrum
-    ``shown``'s total flux where both measure it, in units of ``unit``. A spectrum's own pixels of extreme error (more
-    than ten times its median) are left out, so one very noisy spectrum cannot set the spread."""
-    spread = np.full(np.shape(prepared.flux), np.nan)
-    for k, (flux, measured, log_error) in enumerate(zip(prepared.flux, prepared.measured, prepared.log_error)):
-        both = measured & keep
-        if both.any():
-            error = np.exp(np.asarray(log_error, dtype=np.float64))
-            both &= error <= 10.0 * np.median(error[both])
-        line = _smooth(flux, both, 5)
-        if np.sum(line[both]) > 0:
-            spread[k, both] = np.nansum(shown[both]) / np.sum(line[both]) * line[both]
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # pixels no spectrum measures
-        return np.nanpercentile(spread / unit, [16, 84], axis=0)
-
-
-def _best_match(ax, result, model, inputs):
-    """(b) the combined spectrum of (a) against the best match's model spectrum, at its redshift and in the phase
-    window the comparison scores highest there, scaled to it by least squares over the pixels of small error."""
-    network = model.network
-    label, z = result.best_match
-    k, cell = model.classes.index(label), int(np.abs(model.redshift_grid - z).argmin())
-    combined, error, covered = _coadd(inputs)
-    view = network.matching_view(combined, covered, error)
-    score, valid = (_numpy(value) for value in network.phase_bin_scores(view, cell))
-    shown, error, keep, _ = _shown(model, inputs)
-    rest = model.package.wavelength_grid / (1.0 + z) / 1e4
-    ax.set_title("(b) Best match", loc="left", pad=TITLE_PAD)
-    ax.set_xlabel(f"Rest wavelength at z = {z:.2f} ($\\mu$m)")
-    ax.set_yticks([])
-    if not valid[k].any():
-        return
-    best = int(np.argmax(np.where(valid[k], score[k], -np.inf)))
-    rest_grid = _numpy(model.package.spectral_model["rest_wavelength"]).astype(np.float64) / 1e4
-    spectrum, inside = _numpy(network.reference_spectra["full"])[k, best], _numpy(network.coadd_profile_mask)[k, best]
-    reference = np.interp(rest, rest_grid, spectrum, left=np.nan, right=np.nan)
-    inside = np.interp(rest, rest_grid, inside.astype(np.float64), left=0, right=0)
-    region = keep & np.isfinite(reference) & (inside > 0.5)
-    quiet = region & (error < 2.5 * np.median(error[keep]))
-    if quiet.sum() < 2:
-        return
-    scale = np.sum(shown[quiet] * reference[quiet]) / max(np.sum(reference[quiet] ** 2), 1e-300)
-    unit = max(np.percentile(shown[region], 97), 1e-300)
-    line, fitted = np.where(region, shown, np.nan) / unit, np.where(region, scale * reference, np.nan) / unit
-    ax.plot(rest, line, color=BLUE, lw=1.1)
-    ax.plot(rest, fitted, color="k", lw=0.9)
-    ax.text(0.97, 0.95, _line_name(result), transform=ax.transAxes, color=BLUE, **TEXT)
-    ax.text(0.97, 0.87, f"{_name(label)} model", transform=ax.transAxes, **TEXT)
-    ax.set_xlim(rest[region][0], rest[region][-1])
-    _fill_height(ax, line, fitted)
-
-
-def _bands(ax, result, model, prepared, output):
-    """(c) each visit's flux in the four bands, with its error, against the best match's light curves fitted to them
-    at its redshift and their 68% spread (`strider.brightness.BrightnessTerm.curve`), each band's steady level
-    removed, in observer-frame days from the fitted peak; without a fit, the fluxes from the first visit. Points
-    below S/N 2 are open circles. Points whose error is more than ten times the median do not set the scale, so they
-    cannot flatten the rest; they may run off the panel."""
-    label, z = result.best_match
-    k = model.classes.index(label)
-    dates = np.linspace(prepared.mjd.min() - 25.0, prepared.mjd.max() + 35.0, 200)
-    days, band, flux, error = prepared.band_rows()
-    error = error * output["light_curve_error_scale"]  # the errors the term used
-    fit = model.brightness.curve(days, band, flux, error, k, z, output["peak_date"][k], dates)
-    flux, error = prepared.band_flux, prepared.band_error * output["light_curve_error_scale"]
-    if fit is None:
-        points, days, top = flux, prepared.mjd - prepared.mjd.min(), 0.0
-        reason = "Too few visits to fit" if len(np.unique(prepared.mjd)) < 2 else "No light-curve fit"
-        ax.text(0.97, 0.95, reason, transform=ax.transAxes, **TEXT)
-    else:
-        points, days, top = flux - fit.level, prepared.mjd - fit.peak_date, np.nanmax(fit.mean + fit.sd)
-        ax.text(0.97, 0.95, f"{_name(label)} at z = {z:.2f}", transform=ax.transAxes, **TEXT)
-    seen = np.isfinite(points)
-    ordinary = seen & (error <= 10.0 * np.median(error[seen])) if seen.any() else seen
-    unit = max(top, np.abs(points[ordinary]).max(), 1e-300) if ordinary.any() else 1.0
-    bottom = max(-1.0, min(-0.3, points[ordinary].min() / unit - 0.1)) if ordinary.any() else -0.3
-    detected = points >= DETECTED * error  # filled; the others open, so noise around zero stays quiet
-    for band, colour in enumerate(BANDS):
-        if fit is not None:
-            shown, mean, sd = dates - fit.peak_date, fit.mean[:, band] / unit, fit.sd[:, band] / unit
-            ax.fill_between(shown, mean - sd, mean + sd, color=colour, alpha=0.18, lw=0)
-            ax.plot(shown, mean, color=colour, lw=0.9)
-        low, high = EDGES[band : band + 2] / 1e4
-        for filled in (True, False):
-            mine = seen[:, band] & (detected[:, band] == filled)
-            ax.errorbar(
-                days[mine],
-                points[mine, band] / unit,
-                error[mine, band] / unit,
-                fmt="o",
-                ms=2.5 if filled else 3.2,
-                mfc=colour if filled else "white",
-                mew=0.7,
-                color=colour,
-                elinewidth=0.6,
-                capsize=0,
-                label=f"{low:.2f}–{high:.2f} $\\mu$m" if filled else None,
-            )
-    if (seen & ~detected).any():
-        ax.annotate(
-            f"Open circles: S/N < {DETECTED:g}",
-            (0.97, 0.95),
-            xycoords="axes fraction",
-            xytext=(0, -13),
-            textcoords="offset points",
-            **{**TEXT, "fontsize": 7, "color": GREY},
-        )  # under the label of the fit
-    ax.axhline(0.0, color=GREY, lw=0.5, zorder=-5)
-    ax.set_xlim(days.min() - 5.0, days.max() + 5.0)
-    ax.set_ylim(bottom, 1.35)
-    ax.set_yticks([tick for tick in (-1.0, -0.5, 0.0, 0.5, 1.0) if tick > bottom])
-    ax.legend(
-        loc="lower right",
-        bbox_to_anchor=(1.0, 1.0),
-        ncol=2,
-        fontsize=7,
-        frameon=False,
-        handlelength=0.8,
-        handletextpad=0.3,
-        columnspacing=0.8,
-        borderaxespad=0.2,
-    )
-    ax.set_xlabel("Observer-frame days from peak" if fit is not None else "Observer-frame days")
-    ax.set_ylabel("Relative band flux")
-    ax.set_title("(c) Brightness", loc="left", pad=TITLE_PAD)
-
-
-def _line_name(result):
-    """What the blue line of (a) and (b) is: the spectra combined, or the one spectrum."""
-    return "Combined" if len(result.visits_used) > 1 else "Spectrum"
-
-
-def _name(label):
-    """A class as the figure names it: SN Ia, not Ia."""
-    return "SN Ia" if label == "Ia" else label
-
-
-def _joint(result):
-    """(classes, cells) the probability of each class and redshift cell."""
-    probability = np.array(list(result.class_probabilities.values()))[:, None]
-    return np.nan_to_num(result.class_redshift_posterior) * probability
-
-
-def _ia_and_other(values, names):
-    """The row of ``values`` for SN Ia, and the sum of the other rows."""
-    ia = names.index("Ia")
-    return np.stack([values[ia], np.delete(values, ia, 0).sum(0)])
-
-
-def _redshift_parts(result):
-    """The redshift density if the transient is SN Ia, and if it is of another class, each times its probability:
-    together, the redshift posterior's density."""
-    return _ia_and_other(_joint(result), list(result.class_probabilities)) / result.redshift_cell_widths
-
-
-def _map(ax, result, names, values):
-    """(rows, cells) ``values`` against redshift, relative to their maximum, on a log scale from 10⁻⁴."""
-    from matplotlib.colors import LogNorm
-
-    mesh = ax.pcolormesh(
-        _cell_edges(result.redshift_grid),
-        np.arange(len(names) + 1) - 0.5,
-        np.clip(values / max(values.max(), 1e-300), 1e-4, 1.0),
-        cmap="cmr.ember",
-        norm=LogNorm(1e-4, 1.0),
-        shading="flat",
-        rasterized=True,
-    )
-    ax.set_ylim(len(names) - 0.5, -0.5)
-    ax.set_yticks(range(len(names)), names, fontsize=6)
-    ax.tick_params(axis="y", length=0)
-    return mesh
-
-
-def _probability_map(fig, spec, result):
-    """Every class at every redshift, relative to the most probable cell, with the main and second redshift peaks
-    circled."""
-    values = _joint(result)
-    sub = spec.subgridspec(1, 3, width_ratios=[1, 0.025, 0.07], wspace=0.03)  # the last, room for (e)'s labels
-    ax = fig.add_subplot(sub[0])
-    mesh = _map(ax, result, list(result.class_probabilities), values)
-    edges = _cell_edges(result.redshift_grid)
-    shown = np.flatnonzero((values >= 1e-4 * values.max()).any(0)) if values.max() > 0 else []
-    if len(shown):
-        low, high = edges[shown[0]], edges[shown[-1] + 1]
-        pad = max(0.1, 0.1 * (high - low))
-        ax.set_xlim(max(edges[0], low - pad), min(edges[-1], high + pad))
-    from matplotlib.patheffects import Normal, Stroke
-
-    for n, (redshift, _) in enumerate(result.redshift_peaks[:2]):
-        cell = int(np.abs(result.redshift_grid - redshift).argmin())
-        main = n == 0  # a bold ring; the second, smaller, thinner and fainter
-        ax.plot(
-            redshift,
-            int(np.argmax(values[:, cell])),
-            "o",
-            ms=9 if main else 6,
-            mfc="none",
-            mec="white",
-            mew=1.6 if main else 0.8,
-            alpha=1.0 if main else 0.7,
-            path_effects=[Stroke(linewidth=3.2 if main else 1.8, foreground="black"), Normal()],  # seen on any cell
-            clip_on=False,
-            label="main redshift" if main else "second redshift",
-        )
-    if result.redshift_peaks:
-        ax.legend(
-            loc="lower right",
-            fontsize=6,
-            frameon=True,
-            facecolor="white",
-            edgecolor="none",
-            framealpha=0.85,
-            handletextpad=0.3,
-            borderpad=0.4,
-        )
-    ax.set_xlabel("Redshift")
-    ax.set_title("(d) Every class at every redshift, relative to the most probable", loc="left")
-    fig.colorbar(mesh, cax=fig.add_subplot(sub[1])).ax.tick_params(labelsize=7)
-
-
-def _probabilities(fig, spec, result):
-    """The three most likely classes, SN Ia in blue, and the redshift posterior of all classes, with its central 68%
-    shaded, of SN Ia and of the other classes."""
-    right = spec.subgridspec(2, 1, hspace=0.75, height_ratios=[0.75, 1])
-    ax = fig.add_subplot(right[0])
-    ranked = result._ranked()[:3][::-1]
-    colours = [BLUE if label == "Ia" else ORANGE for label, _ in ranked]
-    ax.barh(range(len(ranked)), [p for _, p in ranked], color=colours, height=0.6)
-    ax.set_yticks(range(len(ranked)), [_name(label) for label, _ in ranked])
-    for y, (_, p) in enumerate(ranked):
-        if p > 0.8:
-            ax.text(p - 0.03, y, _percent(p), va="center", ha="right", fontsize=8, color="white")
-        else:
-            ax.text(p + 0.03, y, _percent(p), va="center", fontsize=8)
-    ax.set_xlim(0, 1.1)
-    ax.set_xticks([0, 0.5, 1])
-    ax.tick_params(axis="y", length=0)
-    ax.set_title("(e) Class", loc="left")
-
-    ax = fig.add_subplot(right[1])
-    grid = result.redshift_grid
-    density = result.redshift_posterior / result.redshift_cell_widths
-    low, high = result.redshift_68
-    peaks = [z for z, _ in result.redshift_peaks[:2]]
-    pad = max(0.1, 1.5 * (high - low))
-    view = (grid >= min(low, *peaks) - pad) & (grid <= max(high, *peaks) + pad)
-    top = max(density[view].max(), 1e-300)
-    shade = view & (grid >= low) & (grid <= high)
-    ax.fill_between(grid[shade], 0, density[shade] / top, color=GREY, alpha=0.3, lw=0)
-    ax.plot(grid[view], density[view] / top, color=GREY, lw=0.6, label="All classes")
-    for part, colour, label in zip(_redshift_parts(result), (BLUE, ORANGE), ("SN Ia", "Other")):
-        if part.any():
-            ax.plot(grid[view], part[view] / top, color=colour, lw=1, label=label)
-    ax.legend(loc="upper right", fontsize=7, frameon=False, handlelength=1.2, borderaxespad=0.2)
-    ax.set_ylim(0, 1.5)  # room above the curves for the legend
-    ax.set_yticks([])
-    ax.set_xlabel("Redshift")
-    ax.set_title("Redshift", loc="left")
