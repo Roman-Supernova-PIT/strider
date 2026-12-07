@@ -11,10 +11,12 @@ spectrum that misses the light curve. Each is a log evidence ratio against no so
 templates and the trial peak dates, less its mean for copies containing only noise (`FitResult.evidence`).
 
 A cell is one class at one grid redshift (``cells`` arguments are grid redshift indices); a slot is one template
-spectrum at one phase. Trial peak dates are rest-frame phases of the anchor spectrum, the one with the highest S/N by
-its own errors (`JointFit.prepare`). The fit runs in 32-bit floats in torch, on a CPU, a CUDA GPU or a Mac's GPU
-(``mps``). Its tables are built in 64-bit and scaled by powers of two to values near 1, as are the errors; the fit is
-unchanged by a constant factor on any of them, and a power of two changes no digits.
+spectrum at one phase. Beyond a template's phases, B takes its spectrum at the nearer end, except for the classes of
+``no_edge``, whose templates count only at their own phases. Trial peak dates are rest-frame phases of the anchor
+spectrum, the one with the highest S/N by its own errors (`JointFit.prepare`). The fit runs in 32-bit floats in torch,
+on a CPU, a CUDA GPU or a Mac's GPU (``mps``). Its tables are built in 64-bit and scaled by powers of two to values
+near 1, as are the errors; the fit is unchanged by a constant factor on any of them, and a power of two changes no
+digits.
 """
 
 import numbers
@@ -38,7 +40,6 @@ ERROR_FLOOR = 3.0  # errors below the profile at the spectrum's level over this 
 SPREAD_MAX = 1.0  # the largest fractional spread of a class light curve
 UNKNOWN = 1.0  # a bin the template does not cover: an unknown flux of this SD, per the model's rms S/N per bin
 NULL_COPIES, NULL_STEP = 2, 20  # copies containing only noise, scored at every NULL_STEP-th grid redshift
-PEAK_PRIOR_ERROR = 3.0  # days, observer frame: a peak-date prior's 1σ error when only its date is given
 PEAK_PRIOR_WRONG = 0.05  # the chance a peak-date prior is wrong: that share of its weight is flat over the dates tried
 BUILD_CHUNK = 25  # grid redshifts built at once at load
 REDSHIFT_CHUNK, CELL_SPECTRA = 50, 500  # redshifts, and redshifts times spectra, scored at once: bounds working memory
@@ -114,10 +115,13 @@ class FitResult(NamedTuple):
         return np.where(np.isneginf(self.log_ratio), -np.inf, self.log_ratio - self.centring)
 
 
-def template_rows(rest, rest_grid, redshifts):
-    """Rest-frame spectra (n, len(rest_grid)) on equal steps in ln λ, averaged over `ROW_POINTS` points in each
-    wavelength bin at every redshift: (z, n, 70) float32, NaN where a bin is not wholly covered, and all NaN for a
-    spectrum covering under `COVERAGE` of the bins."""
+def template_rows(rest, rest_grid, redshifts, native=None, resolution=None):
+    """Rest-frame spectra (n, len(rest_grid)) on equal steps in ln λ in the wavelength bins at every redshift: (z, n,
+    70) float32, all NaN for a spectrum covering under `COVERAGE` of the bins. Each bin is the mean of `ROW_POINTS`
+    points across it, NaN where the bin is not wholly covered; or, given the prism's ``native`` pixels and its
+    ``resolution`` (a package's fit_templates.npz may hold them), as the prism sees it (`_prism_rows`)."""
+    if native is not None and resolution is not None:
+        return _prism_rows(rest, rest_grid, redshifts, native, resolution)
     edges = np.log(ROW_EDGES)
     points = edges[:-1, None] + np.diff(edges)[:, None] * (np.arange(ROW_POINTS) + 0.5) / ROW_POINTS
     out = np.empty((len(redshifts), len(rest), len(points)), np.float32)
@@ -133,17 +137,56 @@ def template_rows(rest, rest_grid, redshifts):
     return out
 
 
-class JointFit:
-    """The joint spectral fit of a model package: its tables, built at load on ``device`` (about 0.7 GB for the
-    released model), and the fit of one transient at a time. ``trained`` (classes, z) marks the cells with training
-    transients; the other arguments are the package's files (`strider.package.Package`). ``dtype`` float64 is for
-    checks; its arrays are handed on in float64 either way."""
+def _prism_rows(rest, rest_grid, redshifts, native, resolution):
+    """`template_rows` as the prism sees them. Each spectrum is blurred by a Gaussian in ln λ of FWHM 1 / R, R linear
+    in wavelength between the points of ``resolution`` (2, points: observed Å, R), cut at 3σ; each native pixel of
+    ``native`` (2, pixels: observed Å edges) is the mean of `ROW_POINTS` points across it; and each bin is the mean of
+    the pixels centred in it. A bin is NaN where its blur reaches a rest flux that is not finite or a pixel's point
+    falls outside ``rest_grid``, and all bins are NaN for a spectrum with no flux in any. The weights are built in
+    64-bit and applied in 32-bit."""
+    bin_of = np.searchsorted(ROW_EDGES, 0.5 * (native[0] + native[1]), side="right") - 1
+    pixels = (bin_of[None] == np.arange(len(ROW_EDGES) - 1)[:, None]).astype(float)
+    pixels /= pixels.sum(1, keepdims=True)
+    e = np.log(native)
+    points = e[0][:, None] + (e[1] - e[0])[:, None] * (np.arange(ROW_POINTS) + 0.5) / ROW_POINTS
+    n, m = len(rest_grid), points.size
+    flux = np.nan_to_num(rest).astype(np.float32)
+    gap = (~np.isfinite(rest)).astype(np.float32)
+    out = np.empty((len(redshifts), len(rest), len(pixels)), np.float32)
+    for at, z in enumerate(redshifts):
+        x = rest_grid + np.log1p(z)
+        sigma = 1 / (np.sqrt(8 * np.log(2)) * np.interp(np.exp(x), *resolution))
+        d = (x[None] - x[:, None]) / sigma[:, None]
+        blur = np.where(np.abs(d) <= 3, np.exp(-0.5 * d * d), 0.0)
+        u = ((points - np.log1p(z)).ravel() - rest_grid[0]) / (rest_grid[1] - rest_grid[0])
+        i0 = np.clip(np.floor(u).astype(int), 0, n - 2)
+        sample = np.zeros((m, n))
+        np.add.at(sample, (np.arange(m), i0), 1 - (u - i0))
+        np.add.at(sample, (np.arange(m), i0 + 1), u - i0)
+        A = pixels @ sample.reshape(*points.shape, n).mean(1) @ (blur / blur.sum(1, keepdims=True))
+        outside = ~((u >= 0) & (u <= n - 1)).reshape(points.shape).all(1)
+        bad = (gap @ (A > 0).T.astype(np.float32) > 0) | (pixels @ outside > 0)
+        out[at] = np.where(bad, np.nan, flux @ A.T.astype(np.float32))
+    out[np.isfinite(out).mean(-1) < COVERAGE] = np.nan
+    out[~(np.abs(np.nan_to_num(out)) > 0).any(-1)] = np.nan
+    return out
 
-    def __init__(self, templates, light_curves, errors, profile, grid, trained, device="cpu", dtype=torch.float32):
+
+class JointFit:
+    """The joint spectral fit of a model package: its tables, built at load on ``device`` (about 1.1 GB for the
+    released model), and the fit of one transient at a time. ``trained`` (classes, z) marks the cells with training
+    transients; ``no_edge`` the classes, by index, whose templates B reads only at their own phases; the other
+    arguments are the package's files (`strider.package.Package`). ``dtype`` float64 is for checks; its arrays are
+    handed on in float64 either way."""
+
+    def __init__(
+        self, templates, light_curves, errors, profile, grid, trained, device="cpu", dtype=torch.float32, no_edge=()
+    ):
         self.dtype = dtype
         self.device = _device(device, dtype)
         self.grid = np.asarray(grid, np.float64)
         self.trained = np.asarray(trained, bool)
+        self.no_edge = tuple(int(k) for k in no_edge)
         self.profile = np.asarray(profile, np.float64)
         self.centres = np.asarray(templates["centres"], np.float64)
         self.edges = np.asarray(templates["edges"], np.float64)
@@ -268,10 +311,18 @@ class JointFit:
         post /= post.sum(0)
         return np.where(total > 0, np.exp(np.log(NOISE_SCALES) @ post), np.nan)
 
+    def light_curve_template(self, cell, key):
+        """Template ``key`` (an index into `keys`) at each of its phases as B reads it at grid redshift ``cell``: (70,
+        phases) float64 over the error profile, beyond its phases its spectrum at the nearer end, or 0 for a class
+        of ``no_edge``."""
+        n_bins, n_keys = len(self.centres), len(self.keys)
+        mu = _numpy(self._mu[cell][:, self._src]).reshape(-1, n_bins, n_keys)[:, :, key]
+        return mu * self._uses[:, key]
+
     def _build(self, templates, curves):
         """The tables, `BUILD_CHUNK` redshifts at a time: the templates over the error profile, mu (z, 70, slots)
         float64, with their coverage as uint8; each slot's scale to its class's light curve and the curve's spread
-        (z, phases × templates); and the light curves."""
+        (z, phases × templates); the slots B reads; and the light curves."""
         cls, template = np.asarray(templates["cls"], np.int64), np.asarray(templates["template"], np.int64)
         entry_bin, rest, rest_grid = np.asarray(templates["bin"]), templates["rest"], templates["rest_grid"]
         key = cls * 10**6 + template
@@ -312,7 +363,9 @@ class JointFit:
         for z0 in range(0, n_z, BUILD_CHUNK):
             zi = np.arange(z0, min(z0 + BUILD_CHUNK, n_z))
             T = np.full((len(zi), n_keys, n_bins, n_rows), np.nan)
-            T[:, k_of, entry_bin] = template_rows(rest, rest_grid, self.grid[zi])
+            T[:, k_of, entry_bin] = template_rows(
+                rest, rest_grid, self.grid[zi], templates.get("native"), templates.get("resolution")
+            )
             for k, b, a, c, r in gaps:
                 T[:, k, b] = (1 - r) * T[:, k, a] + r * T[:, k, c]
             # one set of bins per template and redshift: those that all its spectra present there cover
@@ -344,6 +397,11 @@ class JointFit:
         self._src = torch.tensor(
             np.searchsorted(cols, (edge.T * n_keys + np.arange(n_keys)[None]).reshape(-1)), device=self.device
         )
+        # (phases, templates): the slots B reads, all but those beyond the phases of a template of a no_edge class
+        self._uses = own.T | ~np.isin(key_cls, self.no_edge)[None]
+        self._use_mask = None
+        if not self._uses.all():
+            self._use_mask = torch.tensor(self._uses.reshape(-1), dtype=self.dtype, device=self.device)
         self._nu = torch.tensor(nu / _unit(nu), dtype=self.dtype, device=self.device)
         self._psi2 = torch.tensor(slots(psi2), dtype=self.dtype, device=self.device)
         self._curve = torch.tensor(curve / _unit(curve), dtype=self.dtype, device=self.device)
@@ -400,8 +458,11 @@ class JointFit:
         per_spectrum[..., self._cols] = marginal
         flat = weight.reshape(n_z, dates, spectra * n_bins)
         score_a = torch.bmm(flat, per_spectrum.view(n_z, spectra * n_bins, n_keys))
-        # B: beyond a template's phase range, each spectrum takes the template's spectrum at the nearer end
+        # B: beyond a template's phase range, each spectrum takes the template's spectrum at the nearer end, or for a
+        # class of no_edge counts for nothing
         n, q, c, a = (x[..., self._src] for x in (n, q, c, a))
+        if self._use_mask is not None:
+            n, q, c = (x * self._use_mask for x in (n, q, c))
         v = a * a * self._psi2[zs][:, None]
         nu = self._nu[zs][:, None]
         nn = (n / (1 + q * v) * nu).view(n_z, spectra * n_bins, n_keys)
@@ -501,28 +562,31 @@ def _device(device, dtype=torch.float32):
 
 
 def peak_prior_of(value):
-    """A peak-date prior as (MJD, 1σ observer-frame days, chance wrong) from a date, or a date with its error and
-    chance wrong (None for a default); or None."""
+    """A peak-date prior as (MJD, 1σ observer-frame days, chance wrong) from a date with its error and, optionally,
+    its chance wrong (None for the default); or None. A date without its error is refused."""
+    from .io import PEAK_ERROR_NEEDED
+
     if value is None:
         return None
+    parts = (value,) if np.ndim(value) == 0 else tuple(value)
+    if len(parts) < 2 or parts[1] is None:
+        raise ValueError(f"a peak-date prior needs its error. {PEAK_ERROR_NEEDED}")
     try:
-        parts = (value,) if np.ndim(value) == 0 else tuple(value)
-        if not 1 <= len(parts) <= 3:
+        if len(parts) > 3:
             raise ValueError
-        date, sigma, wrong = (*parts, None, None)[:3]
-        sigma = PEAK_PRIOR_ERROR if sigma is None else sigma
+        date, sigma, wrong = (*parts, None)[:3]
         wrong = PEAK_PRIOR_WRONG if wrong is None else wrong
         if not all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in (date, sigma, wrong)):
             raise ValueError
         date, sigma, wrong = float(date), float(sigma), float(wrong)
     except (TypeError, ValueError):
         raise ValueError(
-            f"a peak-date prior is an MJD, or an MJD, its error in days and the chance it is wrong, not {value!r}"
+            f"a peak-date prior is an MJD and its error in days, and optionally the chance it is wrong, not {value!r}"
         ) from None
     if not np.isfinite(date):
         raise ValueError(f"the peak-date prior's date {date!r} must be a finite MJD")
     if not (np.isfinite(sigma) and sigma > 0):
-        raise ValueError(f"the peak-date prior's error {sigma!r} must be a finite number of days above 0")
+        raise ValueError(f"peak_mjd_error (--peak-date's DAYS) {sigma!r} must be a finite number of days above 0")
     if not 0 <= wrong < 1:
         raise ValueError(f"the chance that the peak date is wrong, {wrong!r}, must be from 0 up to 1")
     return date, sigma, wrong

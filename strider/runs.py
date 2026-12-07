@@ -26,7 +26,8 @@ RUN_FORMAT = "strider-run-1"
 RECORD_KEY = b"strider_run"
 # the columns that say how a row was run rather than what was found, left out when duplicates are compared
 RUN_COLUMNS = ("settings_fingerprint", "seconds", "cpu_seconds", "peak_memory_mb", "gpu_peak_memory_mb")
-SUMMARY_COLUMNS = ("status", "warning_codes", "n_spectra_used", *RUN_COLUMNS[1:])
+SUMMARY_COLUMNS = ("status", "warning_codes", "n_spectra_used", "top_class", "p_ia", *RUN_COLUMNS[1:])
+LIKELY_IA = 0.9  # the P(Ia) from which `summary` counts a transient
 
 
 def run_record(
@@ -37,11 +38,12 @@ def run_record(
     workers=1,
     max_spectra=None,
 ) -> dict:
-    """The record of a run: the model, the settings that change results, the input (``source``), the job and each
-    session's environment. Its ``settings_fingerprint`` covers the model, the STRIDER and schema versions and the
-    settings, not the input, the job or the environment. An open end of the redshift range is written as None."""
+    """The record of a run: the model, the settings that change results, the input (``source``), the job, a code for
+    the results' columns and each session's environment. Its ``settings_fingerprint`` covers the model, the STRIDER and
+    schema versions and the settings, not the input, the job or the environment. An open end of the redshift range is
+    written as None."""
     from . import __version__
-    from .io import SCHEMA_VERSION
+    from .io import SCHEMA_VERSION, results_schema
 
     priors, source = dict(priors or {}), dict(source or {})
     classes = priors.get("classes")
@@ -86,6 +88,7 @@ def run_record(
         "status": "incomplete",
         "settings": settings,
         "settings_fingerprint": hashlib.sha256(_canonical(settings).encode()).hexdigest(),
+        "results_columns": _columns_code(results_schema(model).names),
         "input": {
             "path": source.get("path"),
             "sha256": source.get("sha256"),
@@ -95,6 +98,18 @@ def run_record(
         "started": started,
         "sessions": [{"started": started, "environment": environment(workers)}],
     }
+
+
+def _columns_code(names) -> str:
+    """A short code for a results table's column names, in order."""
+    return hashlib.sha256(",".join(names).encode()).hexdigest()[:16]
+
+
+def _same_columns(saved, current) -> bool:
+    """Whether two run records have the same results columns; so taken when either does not say (before 0.5.0)."""
+    return None in (saved.get("results_columns"), current.get("results_columns")) or (
+        saved["results_columns"] == current["results_columns"]
+    )
 
 
 def environment(workers=1) -> dict:
@@ -143,10 +158,12 @@ def read_record(path) -> dict:
 
 
 def summary(tables) -> dict:
-    """What tables of results (`SUMMARY_COLUMNS` at least) hold together: objects by status and warning code, and
-    the time and memory they took where measured. The time per spectrum is each object's time over the spectra it
-    used."""
-    objects, status, codes, seconds, per_spectrum, cpu, memory, gpu = 0, {}, {}, [], [], [], [], []
+    """What tables of results (`SUMMARY_COLUMNS` at least) hold together: objects by status, how many have a P(Ia)
+    of `LIKELY_IA` or more, objects by top class and by warning code, each most first, and the time and memory they
+    took where measured. The time per spectrum is each object's time over the spectra it used."""
+    objects = likely_ia = 0
+    status, classes, codes = {}, {}, {}
+    seconds, per_spectrum, cpu, memory, gpu = [], [], [], [], []
 
     def count(found, value):
         found[value] = found.get(value, 0) + 1
@@ -159,6 +176,9 @@ def summary(tables) -> dict:
         for found in columns["warning_codes"]:
             for code in found or []:
                 count(codes, code)
+        for value in filter(None, columns["top_class"]):
+            count(classes, value)
+        likely_ia += sum(value is not None and value >= LIKELY_IA for value in columns["p_ia"])
         seconds += [value for value in columns["seconds"] if value is not None]
         per_spectrum += [
             value / used
@@ -172,8 +192,10 @@ def summary(tables) -> dict:
     measured = len(seconds) > 0
     return {
         "objects": objects,
-        "status": dict(sorted(status.items())),
-        "warning_codes": dict(sorted(codes.items())),
+        "status": _most_first(status),
+        "p_ia_at_least_0.9": likely_ia,
+        "top_class": _most_first(classes),
+        "warning_codes": _most_first(codes),
         "seconds_per_object": {
             "measured": len(seconds),
             "total": float(seconds.sum()) if measured else None,
@@ -186,6 +208,10 @@ def summary(tables) -> dict:
         "largest_memory_mb": max(memory, default=None),
         "largest_gpu_memory_mb": max(gpu, default=None),
     }
+
+
+def _most_first(counts):
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
 
 
 def _now() -> str:
@@ -360,6 +386,11 @@ def _resumable(saved, current, folder):
                 f"cannot resume {folder}: {label} changed since it stopped ({there} then, {here} now); write to a "
                 "new output"
             )
+    if not _same_columns(saved, current):
+        raise ValueError(
+            f"cannot resume {folder}: this run was started by a STRIDER whose results have other columns: start a new "
+            "output"
+        )
     if changed or saved["settings_fingerprint"] != current["settings_fingerprint"]:
         raise ValueError(
             f"cannot resume {folder}: the settings changed since it stopped ({'; '.join(changed)}); write to a new "
@@ -425,7 +456,10 @@ def merge(paths, output, partial=False) -> dict:
 def _why_incomplete(jobs, counts, each_once):
     """Why jobs do not make a whole run, and what to do."""
     if each_once:
-        return "the run did not record its input file, so it cannot be checked whole; join it with --partial"
+        return (
+            "the run did not record its input file, so it cannot be checked whole; join it with --partial "
+            "(partial=True in Python)"
+        )
     if len(counts) > 1:
         return f"the files come from runs split into different numbers of jobs ({', '.join(map(str, sorted(counts)))})"
     n, given = next(iter(counts)), [k for k, _ in jobs]
@@ -434,7 +468,8 @@ def _why_incomplete(jobs, counts, each_once):
         return f"job {twice[0]}/{n} is given twice; give each job once"
     missing = ", ".join(f"{k}/{n}" for k in range(n) if k not in given)
     return (
-        f"job {missing} {'is' if ',' not in missing else 'are'} missing: add it, or join what there is with --partial"
+        f"job {missing} {'is' if ',' not in missing else 'are'} missing: add it, or join what there is with --partial "
+        "(partial=True in Python)"
     )
 
 
@@ -452,6 +487,11 @@ def _merged(paths, output, partial):
             raise ValueError(f"{path} was run with other settings or another model than {paths[0]}")
         if (record["input"]["sha256"], record["input"]["only"]) != (first["input"]["sha256"], first["input"]["only"]):
             raise ValueError(f"{path} was run on another input file, or other objects of it, than {paths[0]}")
+        if not _same_columns(record, first) or pq.read_schema(path).names != pq.read_schema(paths[0]).names:
+            raise ValueError(
+                f"{path} was written by a STRIDER whose results have other columns than {paths[0]}: run its job again "
+                "with the same STRIDER"
+            )
     jobs = sorted(tuple(record["job"] or (0, 1)) for record in records)
     counts = {n for _, n in jobs}
     each_once = len(counts) == 1 and [k for k, _ in jobs] == list(range(next(iter(counts))))
@@ -487,9 +527,13 @@ def _merged(paths, output, partial):
     }
     schema = _with_record(pq.read_schema(ordered[0]).empty_table(), record).schema
     temporary = output.with_name(output.name + ".tmp")
-    with pq.ParquetWriter(temporary, schema) as writer:
-        for path, masks in zip(ordered, chosen):
-            for batch, mask in zip(pq.ParquetFile(path).iter_batches(batch_size=1024), masks):
-                writer.write_table(pa.Table.from_batches([batch]).filter(mask))
-    _durable_replace(temporary, output)
+    try:
+        with pq.ParquetWriter(temporary, schema) as writer:
+            for path, masks in zip(ordered, chosen):
+                for batch, mask in zip(pq.ParquetFile(path).iter_batches(batch_size=1024), masks):
+                    writer.write_table(pa.Table.from_batches([batch]).filter(mask))
+        _durable_replace(temporary, output)
+    except BaseException:
+        temporary.unlink(missing_ok=True)  # no half-written file left behind
+        raise
     return record

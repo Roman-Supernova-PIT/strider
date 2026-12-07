@@ -1,6 +1,5 @@
 """Outputs derived from the joint spectral fit at the answer: the peak date and each spectrum's phase, the closest
-templates, the match quality, the noise scale, and the SN Ia stretch and colour or the host's dust. See
-docs/results.rst.
+templates, the match quality and the error scale. See docs/results.rst.
 
 Each is read for the top class at the grid redshift (``cell``) nearest the main peak of its own redshift posterior,
 from the fit run again there with every trial peak date and template kept (`strider.spectral_fit.JointFit.key_scans`);
@@ -13,13 +12,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-from scipy.interpolate import CubicSpline
 from scipy.special import logsumexp
 
-from .posterior import class_groups, quantile
-from .spectral_fit import ROW_EDGES, ROW_POINTS, TRIAL_PHASES, JointFit, _light_curves, _numpy
+from .posterior import FORMER_GROUPS, class_groups, quantile
+from .spectral_fit import TRIAL_PHASES, _light_curves, _numpy
 
-__all__ = ["Derived", "DerivedOutputs", "SETTINGS", "ccm89", "failed", "rank_p_value"]
+__all__ = ["Derived", "DerivedOutputs", "SETTINGS", "failed", "rank_p_value"]
 
 PEAK_UNRELIABLE_SNR = 150.0  # S/N per 100 Å from which the peak date is unreliable
 PEAK_EDGE = 0.05  # the share of the peak date's posterior on the first and last dates tried from which it is unreliable
@@ -30,27 +28,8 @@ MATCH_LEAST = 50  # reference transients a class group needs in a band to be ran
 NOISE_SCALE_SNR = 4.0  # S/N per 100 Å from which the second of a model's two noise-scale ranges applies
 MATCH_LEVEL = 0.05  # a match's p-value below this is poor
 MATCH_MIN_ROWS = 24  # bins a spectrum needs under the template to count in the spectra's score
-SN_IA_COLOUR = 0.1  # the colour freedom of the SN Ia stretch and colour
-SN_IA_C = np.arange(-300, 501, 25) / 1000  # SALT3's c tried
-SN_IA_C_REFERENCE = 0.0  # the c of the SN Ia templates
-DUST_GRID = np.r_[np.arange(-100, 1181, 40), np.arange(1300, 2401, 100)] / 1000  # mag: the extra A_V tried
-DUST_STEP = 0.005  # mag: the step of the A_V posterior
-DUST_COLOUR = 0.1753  # the colour freedom of the dust reddening
-DUST_RV = 3.1
-DUST_SCALE = 1.0  # mag: the exponential prior's scale on the absolute A_V
-DUSTY_EBV, DUSTY_PROBABILITY = 0.1, 0.9  # dusty: P(E(B−V) > DUSTY_EBV) of DUSTY_PROBABILITY or more
-DUST_MIN_SNR = 1.0  # S/N per 100 Å below which E(B−V) is not measured
-SN_IA_MIN_SNR = DUST_MIN_SNR  # S/N per 100 Å below which the SN Ia stretch and colour are not measured either
-DUST_UNMEASURED = ("SLSN", "TDE", "ILOT", "KN", "PISN")  # near-featureless or hot: dust reads like temperature
-SN_IA = "Ia"
-RANGED = ("peak_mjd", "sn_ia_x1", "sn_ia_c")  # the quantities whose 68% ranges a model may scale
-# an output that raised an error: its status field and what it then says
-FAILED_STATUS = (
-    ("match quality", "match_quality", "not assessed: error"),
-    ("SN Ia stretch and colour", "sn_ia_status", "not measured: error"),
-    ("host dust", "ebv_status", "not measured: error"),
-)
-SCANNED = ("peak date", "closest templates", "match quality", "noise scale")  # outputs that read `key_scans`
+RANGED = ("peak_mjd",)  # the quantities whose 68% ranges a model may scale
+SCANNED = ("peak date", "closest templates", "match quality", "error scale")  # outputs that read `key_scans`
 SETTINGS = {
     "peak_unreliable_snr": PEAK_UNRELIABLE_SNR,
     "peak_edge": PEAK_EDGE,
@@ -61,18 +40,6 @@ SETTINGS = {
     "match_bands": list(MATCH_BANDS),
     "match_least": MATCH_LEAST,
     "noise_scale_snr": NOISE_SCALE_SNR,
-    "sn_ia_colour": SN_IA_COLOUR,
-    "sn_ia_c": [float(c) for c in SN_IA_C],
-    "sn_ia_c_reference": SN_IA_C_REFERENCE,
-    "dust_grid": [float(v) for v in DUST_GRID],
-    "dust_step": DUST_STEP,
-    "dust_colour": DUST_COLOUR,
-    "dust_rv": DUST_RV,
-    "dust_scale": DUST_SCALE,
-    "dusty_ebv": DUSTY_EBV,
-    "dusty_probability": DUSTY_PROBABILITY,
-    "dust_min_snr": DUST_MIN_SNR,
-    "dust_unmeasured": list(DUST_UNMEASURED),
 }
 
 
@@ -90,33 +57,20 @@ class DerivedOutputs:
     phase: list[float] | None = None
     phase_err_high: list[float] | None = None
     phase_err_low: list[float] | None = None
-    sn_ia_x1: float | None = None
-    sn_ia_x1_err_high: float | None = None
-    sn_ia_x1_err_low: float | None = None
-    sn_ia_c: float | None = None
-    sn_ia_c_err_high: float | None = None
-    sn_ia_c_err_low: float | None = None
-    sn_ia_status: str = "not measured"
-    ebv: float | None = None
-    ebv_err_high: float | None = None
-    ebv_err_low: float | None = None
-    ebv_upper_limit: bool = False
-    p_dusty: float | None = None
-    ebv_status: str = "not measured"
     closest_templates: list[tuple[str, float]] = field(default_factory=list)
     match_quality: str = "not assessed"
     match_quality_p: float | None = None
     match_quality_part: str | None = None
-    noise_scale: float | None = None
+    match_quality_group: str | None = None
+    error_scale: float | None = None
     errors_mismatch: bool = field(default=False, metadata={"flag": True})
 
     @property
     def flags(self):
-        """``peak_unreliable``, ``poor_match``, ``dusty`` and ``errors_mismatch``."""
+        """``peak_unreliable``, ``poor_match`` and ``errors_mismatch``."""
         return {
             "peak_unreliable": self.peak_unreliable_reason is not None,
             "poor_match": self.match_quality == "poor",
-            "dusty": self.ebv_status == "measured" and self.p_dusty >= DUSTY_PROBABILITY,
             "errors_mismatch": self.errors_mismatch,
         }
 
@@ -128,35 +82,20 @@ class DerivedOutputs:
 
 
 def failed(reason="joint fit failed"):
-    """The derived outputs when the fit could not be used: each marked not measured or not assessed, and why."""
-    return DerivedOutputs(
-        sn_ia_status=f"not measured: {reason}",
-        ebv_status=f"not measured: {reason}",
-        match_quality=f"not assessed: {reason}",
-    )
+    """The derived outputs when the fit could not be used: the match quality not assessed, and why."""
+    return DerivedOutputs(match_quality=f"not assessed: {reason}")
 
 
 class Derived:
     """The derived outputs of a model package, read from its joint spectral fit ``fit``.
 
     ``fusion`` holds the fit's weight a, A's ratio and I0; ``config`` holds the derived outputs' settings, among them
-    ``range_scale``, a factor by class on the 68% ranges of the peak date, x1 and c, fitted on simulations. Without
-    ``reference``, the reference transients' match scores, the match quality is not assessed.
+    ``range_scale``, a factor by class on the 68% range of the peak date, fitted on simulations (factors for other
+    quantities are ignored). Without ``reference``, the reference transients' match scores, the match quality is not
+    assessed.
     """
 
-    def __init__(
-        self,
-        fit,
-        classes,
-        light_curves,
-        errors,
-        fusion,
-        config,
-        sn_ia_templates,
-        colour_law,
-        names=None,
-        reference=None,
-    ):
+    def __init__(self, fit, classes, light_curves, errors, fusion, config, names=None, reference=None):
         self.fit, self.classes = fit, list(classes)
         if len(self.classes) != fit.trained.shape[0]:
             raise ValueError("the derived outputs need one class name for each of the fit's classes")
@@ -165,9 +104,6 @@ class Derived:
         self.exposure_scale = float(fusion["exposure_scale"])
         _, self.curve, self.spread, self.days = _light_curves(light_curves, fit.grid)
         self.f2 = np.asarray(errors["f"], np.float64) ** 2
-        self.template_av = float(config["template_av"])
-        self.colour_spread = {name: float(value) for name, value in config["colour_spread"].items()}
-        self.colour_spread_default = float(config["colour_spread_default"])
         scale = config.get("range_scale", {})
         self.range_scale = {name: _factors(scale.get(name, 1.0)) for name in RANGED}
         ranges = config.get("noise_scale_range")
@@ -175,17 +111,6 @@ class Derived:
         self.names = {int(key): str(name) for key, name in (names or {}).items()}
         self.groups = class_groups(self.classes)
         self.reference = None if reference is None else _reference(reference)
-        self.sn_ia = JointFit(
-            sn_ia_templates, light_curves, errors, fit.profile, fit.grid, fit.trained, fit.device, fit.dtype
-        )
-        self.x1 = np.asarray(config["sn_ia_x1"], np.float64)
-        if np.any(self.sn_ia.key_classes != 0) or len(self.x1) != len(self.sn_ia.keys):
-            raise ValueError("the SN Ia templates must be of the first class, one x1 for each")
-        rest = np.exp(_row_points())[None] / (1 + fit.grid)[:, None, None]
-        law = np.interp(rest, colour_law["wave"], colour_law["colorlaw"])
-        self.colour_factors = [(10 ** (-0.4 * (c - SN_IA_C_REFERENCE) * law)).mean(-1) for c in SN_IA_C]
-        reddening = ccm89(rest, DUST_RV)
-        self.dust_factors = [(10 ** (-0.4 * v * reddening)).mean(-1) for v in DUST_GRID]
 
     def __call__(self, prepared, mjd, cls, cell, exposure, snr):
         """The `DerivedOutputs` at class ``cls`` and grid redshift ``cell`` (indices), given the fit's exposure I and
@@ -201,9 +126,7 @@ class Derived:
             "peak date": lambda: self.peak_date(prepared, mjd, cls, cell, tied, exposure, snr),
             "closest templates": lambda: self.closest_templates(cls, free, tied, exposure),
             "match quality": lambda: self.match_quality(prepared, cls, cell, free, tied, exposure, snr),
-            "SN Ia stretch and colour": lambda: self.sn_ia_readout(prepared, cls, cell, exposure, snr),
-            "host dust": lambda: self.host_dust(prepared, cls, cell, exposure, snr),
-            "noise scale": lambda: self.noise_scale(prepared, cls, cell, free, tied, exposure, snr),
+            "error scale": lambda: self.noise_scale(prepared, cls, cell, free, tied, exposure, snr),
         }
         for name, part in parts.items():
             if name in failures:
@@ -215,9 +138,8 @@ class Derived:
                 continue
             for key, value in values.items():
                 setattr(out, key, value)
-        for name, status_field, status in FAILED_STATUS:
-            if name in failures:
-                setattr(out, status_field, status)
+        if "match quality" in failures:
+            out.match_quality = "not assessed: error"
         return out, failures
 
     def powers(self, exposure):
@@ -281,7 +203,8 @@ class Derived:
         if scores is None:
             return {"match_quality": "not assessed: class"}
         band = int(np.searchsorted(MATCH_BANDS, snr, side="right")) - 1
-        reference = self.reference.get((band, self.groups[cls]), self.reference[band, None])
+        group = self.groups[cls] if (band, self.groups[cls]) in self.reference else None
+        reference = self.reference[band, group]
         p_values = {
             part: rank_p_value(r, v)
             for part, r, v in zip(("spectra", "light curve"), reference, scores)
@@ -295,6 +218,7 @@ class Derived:
             "match_quality": "poor" if p < MATCH_LEVEL else "good",
             "match_quality_p": p,
             "match_quality_part": part,
+            "match_quality_group": group or "all",
         }
 
     def match_scores(self, prepared, cls, cell, exposure, scans=None):
@@ -313,9 +237,8 @@ class Derived:
         fit = self.fit
         z1 = torch.tensor([1 + float(fit.grid[cell])], dtype=fit.dtype, device=fit.device)
         weights, phases = fit._phase_weights(prepared.dt, z1)
-        n_bins, n_keys = len(fit.centres), len(fit.keys)
-        mu = _numpy(fit._mu[cell][:, fit._src]).reshape(-1, n_bins, n_keys)[:, :, key]
-        nu = _numpy(fit._nu[cell]).reshape(n_bins, n_keys)[:, key]
+        mu = fit.light_curve_template(cell, key)
+        nu = _numpy(fit._nu[cell]).reshape(len(fit.centres), len(fit.keys))[:, key]
         light = _numpy(fit._light(cls, slice(cell, cell + 1), phases)[0, date])
         w, phase = _numpy(weights[0, date]), _numpy(phases[0, date])
         y, ok = prepared.y, prepared.ok
@@ -356,61 +279,6 @@ class Derived:
         var = sa**2 + spread * (level * curve) ** 2
         return spectra, float((np.sum((a - level * curve) ** 2 / var) - use.sum()) / np.sqrt(2 * use.sum()))
 
-    def sn_ia_readout(self, prepared, cls, cell, exposure, snr):
-        """SN Ia x1, from A and B as weighted, and c, from B alone at full weight: posterior means and their errors on
-        the SALT3 grid, flat prior, with the colour freedom `SN_IA_COLOUR`."""
-        if self.classes[cls] != SN_IA:
-            return {"sn_ia_status": "not measured: not SN Ia"}
-        if not snr >= SN_IA_MIN_SNR:
-            return {"sn_ia_status": "not measured: " + ("no S/N" if np.isnan(snr) else f"S/N below {SN_IA_MIN_SNR:g}")}
-        keys = _factor_scans(self.sn_ia, prepared, cell, SN_IA_COLOUR, self.colour_factors)
-        free, tied = keys[:, 0], keys[:, 1]
-        x1 = _grid_summary(self.powers(exposure)[1] * (self.ratio * free + tied), self.x1, SN_IA_C)
-        c = _grid_summary(tied, self.x1, SN_IA_C)
-        if x1 is None or c is None:
-            return {"sn_ia_status": "not measured: joint fit failed"}
-        x1, c = x1[0], c[1]
-        (x1_up, x1_down), (c_up, c_down) = self._errors("sn_ia_x1", cls, *x1), self._errors("sn_ia_c", cls, *c)
-        return {
-            "sn_ia_x1": x1[0],
-            "sn_ia_x1_err_high": x1_up,
-            "sn_ia_x1_err_low": x1_down,
-            "sn_ia_c": c[0],
-            "sn_ia_c_err_high": c_up,
-            "sn_ia_c_err_low": c_down,
-            "sn_ia_status": "measured",
-        }
-
-    def host_dust(self, prepared, cls, cell, exposure, snr):
-        """E(B−V), with the class's templates reddened by an extra A_V on `DUST_GRID` (CCM89): its median and errors,
-        an upper limit when the posterior peaks at no dust, and P(E(B−V) > `DUSTY_EBV`)."""
-        name = self.classes[cls]
-        if name == SN_IA:
-            return {"ebv_status": "not measured: SN Ia"}
-        keys = self._keys(cls)
-        if name in DUST_UNMEASURED or not keys.stop > keys.start:
-            return {"ebv_status": "not measured: class"}
-        if not snr >= DUST_MIN_SNR:
-            return {"ebv_status": "not measured: " + ("no S/N" if np.isnan(snr) else f"S/N below {DUST_MIN_SNR:g}")}
-        scans = _factor_scans(self.fit, prepared, cell, DUST_COLOUR, self.dust_factors)[..., keys]
-        loglike = self.powers(exposure)[1] * (self.ratio * scans[:, 0] + scans[:, 1])
-        loglike = loglike[:, np.isfinite(loglike[0])]
-        if not loglike.shape[1]:
-            return {"ebv_status": "not measured: class"}
-        loglike = np.logaddexp.reduce(loglike, 1) - np.log(loglike.shape[1])
-        spread = self.colour_spread.get(name, self.colour_spread_default)
-        av, p = _av_posterior(loglike, DUST_GRID, self.template_av, DUST_SCALE, spread)
-        cumulative = np.cumsum(p)
-        middle, low, high = (float(np.interp(q, cumulative, av)) / DUST_RV for q in (0.5, 0.16, 0.84))
-        return {
-            "ebv": middle,
-            "ebv_err_high": high - middle,
-            "ebv_err_low": middle - low,
-            "ebv_upper_limit": bool(np.argmax(p) == np.flatnonzero(av >= 0)[0]),
-            "p_dusty": float(p[av > DUSTY_EBV * DUST_RV].sum()),
-            "ebv_status": "measured",
-        }
-
     def noise_scale(self, prepared, cls, cell, free, tied, exposure, snr):
         """The spectra's median noise scale at the most probable template and trial date, and whether it lies outside
         the range expected at the S/N (``errors_mismatch``)."""
@@ -423,9 +291,9 @@ class Derived:
             return {}
         middle = float(np.nanmedian(scales))
         if self.noise_scale_range is None:
-            return {"noise_scale": middle}
+            return {"error_scale": middle}
         low, high = self.noise_scale_range[int(snr >= NOISE_SCALE_SNR)]
-        return {"noise_scale": middle, "errors_mismatch": not low <= middle <= high}
+        return {"error_scale": middle, "errors_mismatch": not low <= middle <= high}
 
     def _keys(self, cls):
         return slice(int(self.first[cls]), int(self.first[cls + 1]))
@@ -440,28 +308,6 @@ class Derived:
         factors = self.range_scale[quantity]
         factor = factors.get(self.classes[cls], factors["default"])
         return float(factor * (high - middle)), float(factor * (middle - low))
-
-
-def ccm89(wavelength, rv):
-    """The extinction law of Cardelli, Clayton & Mathis (1989), A_λ / A_V at ``wavelength`` in Å (1000-33,333 Å)."""
-    x = 1e4 / np.asarray(wavelength, np.float64)
-    if np.any((x < 0.3) | (x > 10)):
-        raise ValueError("CCM89 covers 1000 to 33,333 Å")
-    a, b = np.empty_like(x), np.empty_like(x)
-    infrared, optical, ultraviolet, far = x < 1.1, (x >= 1.1) & (x < 3.3), (x >= 3.3) & (x < 8), x >= 8
-    y = x[infrared] ** 1.61
-    a[infrared], b[infrared] = 0.574 * y, -0.527 * y
-    y = x[optical] - 1.82
-    a[optical] = np.polyval([0.32999, -0.7753, 0.01979, 0.72085, -0.02427, -0.50447, 0.17699, 1.0], y)
-    b[optical] = np.polyval([-2.09002, 5.3026, -0.62251, -5.38434, 1.07233, 2.28305, 1.41338, 0.0], y)
-    u = x[ultraviolet]
-    y = np.clip(u - 5.9, 0, None)
-    a[ultraviolet] = 1.752 - 0.316 * u - 0.104 / ((u - 4.67) ** 2 + 0.341) - 0.04473 * y**2 - 0.009779 * y**3
-    b[ultraviolet] = -3.09 + 1.825 * u + 1.206 / ((u - 4.62) ** 2 + 0.263) + 0.213 * y**2 + 0.1207 * y**3
-    y = x[far] - 8
-    a[far] = -1.073 - 0.628 * y + 0.137 * y**2 - 0.07 * y**3
-    b[far] = 13.67 + 4.257 * y - 0.42 * y**2 + 0.374 * y**3
-    return a + b / rv
 
 
 def rank_p_value(reference, score):
@@ -483,7 +329,8 @@ def _factors(value):
 def _reference(reference):
     """The reference match scores, sorted and finite, by S/N band and by class group with `MATCH_LEAST` or more in
     the band, and for the whole band (group None)."""
-    snr, group = np.asarray(reference["snr"], np.float64), np.asarray(reference["group"]).astype(str)
+    snr = np.asarray(reference["snr"], np.float64)
+    group = np.array([FORMER_GROUPS.get(name, name) for name in np.asarray(reference["group"]).astype(str)], str)
     band = np.searchsorted(MATCH_BANDS, snr, side="right") - 1
     parts = [np.asarray(reference[part], np.float64) for part in ("spectra", "light_curve")]
     out = {}
@@ -500,22 +347,6 @@ def _reference(reference):
 def _finite(values):
     values = np.asarray(values, np.float64)
     return values[np.isfinite(values)]
-
-
-def _row_points():
-    """ROW_POINTS points across each wavelength bin, equal in ln λ (70, points)."""
-    edges = np.log(ROW_EDGES)
-    return edges[:-1, None] + np.diff(edges)[:, None] * (np.arange(ROW_POINTS) + 0.5) / ROW_POINTS
-
-
-def _per_key(scans):
-    """A's and B's log-mean-exp over the trial dates (2, templates)."""
-    return logsumexp(scans, 1) - np.log(scans.shape[1])
-
-
-def _factor_scans(fit, prepared, cell, colour, factors):
-    """A's and B's log-mean-exp over the trial dates (factors, 2, templates), each factor on the templates in turn."""
-    return np.stack([_per_key(fit.key_scans(prepared, [cell], colour=colour, factor=f)[:, 0]) for f in factors])
 
 
 def _template_weights(free, tied, power_free, power_tied):
@@ -535,39 +366,3 @@ def _light_curve_scale(a, sa, curve, spread):
         var = sa**2 + spread * (max(scale, 0) * curve) ** 2
         scale = np.sum(a * curve / var) / max(np.sum(curve**2 / var), 1e-300)
     return scale
-
-
-def _grid_summary(loglike, x1, c):
-    """x1's and c's posterior mean and 68% range from a log likelihood on the (c, x1) grid under a flat prior;
-    None where nothing is finite. A mean at an end of its grid stays there, whatever the rounding."""
-    finite = np.isfinite(loglike)
-    if not finite.any():
-        return None
-    p = np.exp(np.where(finite, loglike - loglike[finite].max(), -np.inf))
-    p /= p.sum()
-    return [
-        (float(np.clip(np.sum(grid * m), grid.min(), grid.max())), quantile(grid, m, 0.16), quantile(grid, m, 0.84))
-        for grid, m in ((x1, p.sum(0)), (c, p.sum(1)))
-    ]
-
-
-def _av_posterior(loglike, grid, own, scale, spread):
-    """The total A_V (extra plus the templates' ``own``) and its probabilities on a fine grid: the log likelihood on
-    ``grid`` by cubic spline, smoothed by a Gaussian of SD ``spread`` (the class's template colours), times an
-    exponential prior of ``scale`` on the total A_V. Beyond the grid the log likelihood falls on at its end slopes, or
-    stays level where it rises outward."""
-    x = np.arange(grid[0], grid[-1] + 1e-9, DUST_STEP)
-    spline = CubicSpline(grid, loglike)
-    smooth = spline(x)
-    if spread > 0:
-        pad = np.arange(1, int(round(4 * spread / DUST_STEP)) + 1) * DUST_STEP
-        left, right = max(float(spline(grid[0], 1)), 0.0), min(float(spline(grid[-1], 1)), 0.0)
-        wide = np.r_[smooth[0] - left * pad[::-1], smooth, smooth[-1] + right * pad]
-        top = wide.max()
-        kernel = np.exp(-0.5 * (np.r_[-pad[::-1], 0, pad] / spread) ** 2)
-        smoothed = np.convolve(np.exp(wide - top), kernel / kernel.sum(), "same")
-        smooth = np.log(np.clip(smoothed[len(pad) : len(pad) + len(x)], 1e-300, None)) + top
-    av = x + own
-    log_p = np.where(av >= 0, smooth - av / scale, -np.inf)
-    p = np.exp(log_p - log_p.max())
-    return av, p / p.sum()

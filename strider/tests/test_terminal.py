@@ -57,24 +57,38 @@ def test_plain_it_is_the_result_s_own_text():
 def test_in_a_terminal_the_report_is_framed_and_coloured_by_meaning(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
-    one = result("clean", warnings=["second redshift near z 2.10"], flags=result("clean").flags | {"dusty": True})
+    one = result("clean", warnings=["shape and light-curve scores disagree"])
+    one.flags = one.flags | {"poor_match": True}
     style = terminal.Style(Stream(tty=True))
     shown = terminal.report(one, "clean", style, "figures/clean.png", full=True)
     lines = PLAIN.sub("", shown).splitlines()
-    assert lines[0].startswith("✦ clean ═") and len(lines[0]) == terminal.WIDTH
+    assert lines[0].startswith("✦ clean ═") and len(lines[0]) == terminal.WIDTH == 80
     assert lines[-2] == "═" * terminal.WIDTH and lines[-1] == "  FIGURE         figures/clean.png"
-    assert lines[1] == "  CLASS          IIL             97% · IIn 3%" and lines[2].endswith("1.173 (+0.014, −0.011)")
-    assert "  NOTES          dusty: E(B−V) 0.06 (+0.08, −0.04)" in lines
-    assert "── Report: IIL at z 1.17 " + "─" * 54 in lines  # complete, never cut, 79 wide
-    assert "  SPECTRUM  OBSERVED (MJD)  PHASE (REST-FRAME DAYS FROM THE PEAK)" in lines
-    assert "  \033[2mEach phase is uncertain by (± 2.4) days, from the peak date.\033[0m" in shown.splitlines()
+    assert lines[1] == "  CLASS          IIL             97%, IIn 3%" and lines[3].endswith("1.173 (+0.014, −0.011)")
+    assert lines[2] == "  GROUP          SN II           >99%"
+    assert lines[5] == "  CONFIDENCE     Medium          IIL ahead of the runner-up, IIn (spectra only)"
+    assert lines[7] == "  DATA           17 spectra      over 120 days observed, S/N 5.3 per 100 Å"
+    assert "  NOTES          poor fit to the best template" in lines
+    assert "── Report: IIL at z 1.17 " + "─" * 55 in lines  # complete, never cut, 80 wide
+    assert "  PHASES         +0.6 to +55.8   rest-frame days from the peak, each ± 2.4" in lines
+    first = lines.index("  SCORES         NETWORK         SHAPE           LIGHT CURVE")
+    assert lines[first + 1] == "                 IIL             IIn             IIL"
+    first = lines.index("  CLASS PROBABILITIES")
+    assert lines[first + 1 : first + 5] == [
+        "  IIL   █████████████████████████████    97%",
+        "  IIn   █                                 3%",
+        "  IIP   ▏                                <1%",
+        "  others <1%",
+    ]
     assert all(len(line) <= terminal.WIDTH for line in lines)
     assert f"\033[{terminal.MEDIUM};1mMedium\033[0m" in shown  # the class confidence by its meaning
-    assert f"\033[{terminal.NOTE}msecond redshift near z 2.10\033[0m" in shown
-    assert f"\033[{terminal.RULE}m✦\033[0m" in shown and "\033[2mCONFIDENCE" in shown
+    assert f"\033[{terminal.NOTE}mshape and light-curve scores disagree\033[0m" in shown
+    assert f"\033[{terminal.RULE}m✦\033[0m" in shown and f"\033[{terminal.RULE}m{'█' * 29}\033[0m" in shown
+    assert "\033[2m" not in shown  # nothing faint
+    assert "  \033[1mCLASS PROBABILITIES\033[0m" in shown.splitlines() and "  IIn   █   " in shown
     # the same rows as the plain report, in capitals and with its symbols
     plain = one.report("clean").splitlines()
-    assert len(lines) == len(plain) + 2 and lines[5].upper().replace("·", ",") == plain[5].upper()
+    assert len(lines) == len(plain) + 2 and lines[7].upper().replace("Å", "A") == plain[7].upper()
 
 
 def test_the_lines_above_and_below_a_run(monkeypatch):
@@ -83,10 +97,11 @@ def test_the_lines_above_and_below_a_run(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
     plain, fancy = terminal.Style(Stream()), terminal.Style(Stream(tty=True))
-    assert terminal.banner(plain, "strider-15class-3.0") == f"STRIDER {__version__}   strider-15class 3.0   CPU"
-    shown = PLAIN.sub("", terminal.banner(fancy, "strider-15class-3.0", "cuda"))
-    assert shown == f"✦ STRIDER {__version__} · strider-15class 3.0 · NVIDIA GPU"
-    assert terminal.banner(plain, "strider-15class-3.0", "mps").endswith("   Mac GPU")
+    assert terminal.banner(plain, "my-model-1.0") == f"STRIDER {__version__}, my-model-1.0, CPU"
+    shown = terminal.banner(fancy, "strider-15class-0.5", "cuda")  # the name the model loads by
+    assert PLAIN.sub("", shown) == f"✦ STRIDER {__version__}, strider-15class, NVIDIA GPU"
+    assert "·" not in shown and "\033[2m" not in shown
+    assert terminal.banner(plain, "strider-15class-0.5", "mps") == f"STRIDER {__version__}, strider-15class, Mac GPU"
     assert terminal.finished(plain, 1, 0, 79) == "1 transient classified in 1 min 19 s"
     assert terminal.finished(plain, 2, 1, 5) == "2 transients classified, 1 failed, in 5 s"
     assert terminal.finished(plain, 412, 3, 7500, "results.parquet") == (
@@ -97,20 +112,21 @@ def test_the_lines_above_and_below_a_run(monkeypatch):
     )
 
 
-def test_the_last_line_gives_the_most_memory_a_process_used_and_the_device(monkeypatch):
+def test_the_last_line_gives_the_most_memory_a_process_used(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
     plain, fancy = terminal.Style(Stream()), terminal.Style(Stream(tty=True))
-    shown = terminal.finished(fancy, 1, 0, 17, memory_mb=4600.0, device="cpu")
-    assert PLAIN.sub("", shown) == "✓ 1 transient classified in 17 s · at most 4.6 GB of memory · CPU"
-    assert shown.endswith("\033[2m · at most 4.6 GB of memory · CPU\033[0m")  # quieter, as in the line above a run
-    assert terminal.finished(plain, 1, 0, 17, memory_mb=850.0, device="cuda") == (
-        "1 transient classified in 17 s   at most 850 MB of memory   NVIDIA GPU"
+    shown = terminal.finished(fancy, 1, 0, 17, memory_mb=4600.0)
+    assert PLAIN.sub("", shown) == "✓ 1 transient classified in 17 s, at most 4.6 GB of memory"  # the device is above
+    assert shown.endswith("17 s, at most 4.6 GB of memory") and "\033[2m" not in shown
+    assert (
+        terminal.finished(plain, 1, 0, 17, memory_mb=850.0)
+        == "1 transient classified in 17 s, at most 850 MB of memory"
     )
-    assert terminal.finished(plain, 3, 0, 2, "results.parquet", 10, 4600.0, "mps") == (
-        "3 classified in 2 s -> results.parquet (10 in the file)   at most 4.6 GB of memory   Mac GPU"
+    assert terminal.finished(plain, 3, 0, 2, "results.parquet", 10, 4600.0) == (
+        "3 classified in 2 s -> results.parquet (10 in the file), at most 4.6 GB of memory"
     )
-    assert terminal.finished(plain, 1, 0, 17, device="cpu") == "1 transient classified in 17 s   CPU"  # unmeasured
+    assert terminal.finished(plain, 1, 0, 17) == "1 transient classified in 17 s"  # unmeasured
     assert [terminal.memory(mb) for mb in (850.0, 999.4, 999.6, 4630.0, 12400.0)] == [
         "850 MB",
         "999 MB",
@@ -131,31 +147,31 @@ def test_the_live_line_follows_the_log_and_puts_warnings_above_it(capsys):
     log = logging.getLogger("strider")
     before = log.level, log.propagate, warnings.showwarning
     with terminal.LiveLine(name="sn_ia") as live:
-        assert live.text() == "Classifying sn_ia   0 s"
-        log.debug("sn_ia: ok in 3 s", extra={"done": 1, "failed": 0, "peak_memory_mb": 4600.0})
-        assert live.text().startswith("1 transient   ") and live.memory == 4600.0
+        assert live.text() == "Classifying sn_ia, 0 s"
+        log.debug("sn_ia: classified in 3 s", extra={"done": 1, "failed": 0, "peak_memory_mb": 4600.0})
+        assert live.text().startswith("1 transient, ") and live.memory == 4600.0
         log.info("1 done, 0 failed, after 3 s", extra={"done": 2, "failed": 1})
-        assert live.text().startswith("2 transients   1 failed   ")
+        assert live.text().startswith("2 transients, 1 failed, ")
         warnings.warn("the figure could not be saved", stacklevel=1)
-    err = capsys.readouterr().err
-    assert "warning: the figure could not be saved\n" in err and "sn_ia: ok" not in err  # each transient with verbose
+    err = capsys.readouterr().err  # each transient's line only with verbose
+    assert "warning: the figure could not be saved\n" in err and "sn_ia: classified" not in err
     assert (log.level, log.propagate, warnings.showwarning) == before
-    assert terminal.LiveLine(workers=4).text() == "Classifying transients on 4 workers   0 s"
+    assert terminal.LiveLine(workers=4).text() == "Classifying transients on 4 workers, 0 s"
     counted = terminal.LiveLine(workers=4, total=10)
-    assert counted.text() == "Classifying 10 transients on 4 workers   0 s"
+    assert counted.text() == "Classifying 10 transients on 4 workers, 0 s"
     counted.started -= 32
     counted.emit(logging.makeLogRecord({"levelno": logging.INFO, "msg": "", "done": 2, "failed": 0}))
-    assert counted.text() == "2/10 transients   32 s   16 s each   about 2 min 08 s left"
+    assert counted.text() == "2/10 transients, 32 s, 16 s each, about 2 min 08 s left"
     counted.started, counted.last = counted.started - 10, counted.last - 10  # 10 s on, nothing new finished
-    assert counted.text() == "2/10 transients   42 s   16 s each   about 1 min 58 s left"  # down, not up
+    assert counted.text() == "2/10 transients, 42 s, 16 s each, about 1 min 58 s left"  # down, not up
     counted.started, counted.last = counted.started - 200, counted.last - 200  # past the estimate
-    assert counted.text().endswith("16 s each   finishing")
+    assert counted.text().endswith("16 s each, finishing")
     quick = terminal.LiveLine(total=100)
     quick.started -= 3
     quick.emit(logging.makeLogRecord({"levelno": logging.INFO, "msg": "", "done": 2, "failed": 0}))
     assert "1.5 s each" in quick.text()
     quick.style.fancy = True
-    assert quick.text().startswith("2/100 transients · 3 s · 1.5 s each · about")
+    assert quick.text().startswith("2/100 transients, 3 s, 1.5 s each, about")
 
 
 def test_a_run_counts_its_transients_from_the_ids_alone(tmp_path):
@@ -241,5 +257,7 @@ def test_a_build_up_follows_the_summary_plain_and_framed(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
     framed = PLAIN.sub("", terminal.report(one, "sn_ia", terminal.Style(Stream(tty=True)), full=True)).splitlines()
-    assert any(line.startswith("── How it built up as the spectra arrived ─") for line in framed)
+    assert "  SPECTRUM BY SPECTRUM" in framed and framed.index("  SPECTRUM BY SPECTRUM") > framed.index(
+        "  CLASS PROBABILITIES"
+    )
     assert all(len(line) <= terminal.WIDTH for line in framed) and framed[-1] == "═" * terminal.WIDTH

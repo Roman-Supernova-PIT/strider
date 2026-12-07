@@ -93,7 +93,10 @@ def rows(wavelength, flux, error, mjd, mask=None):
                 f"; its wavelengths run from {waves.min():.4g} to {waves.max():.4g}, all outside that range: check "
                 "their unit (--wavelength-unit, or wavelength_unit= in Python)"
             )
-        raise ValueError(f"no spectrum fills {MINIMUM_ROWS} of the 70 wavelength bins from 7600 to 17800 Å{unit}")
+        raise ValueError(
+            f"no spectrum fills {MINIMUM_ROWS} of the 70 wavelength bins from 7600 to 17800 Å"
+            f"{unit or ' (are the pixels wider than the bins?)'}"
+        )
     found.sort(key=lambda entry: entry[:3])
     used = [entry[3] for entry in found]
     dates = np.array([entry[0] for entry in found])
@@ -203,8 +206,24 @@ def _vast_rows_replaced(flux, error, mjd, profile):
 def snr_per_100A(wavelength, flux, error, use):
     """The S/N per 100 Å over 1.0-1.6 µm of spectra combined, from their original pixels (one float64 array per
     spectrum; ``use`` False to leave a pixel out): the coadd's flux integrated over `LEVEL_RANGE`, over that
-    integral's error and √60. NaN if the coadd covers less than `BAND_COVER` of the range."""
+    integral's error and √60. NaN if the coadd, or the wavelength bins any of the spectra fill (`_band_cover`), cover
+    less than `BAND_COVER` of the range."""
+    if _band_cover(wavelength, flux, error, use) < BAND_COVER:
+        return np.nan
     return _integrated(*_coadd(wavelength, flux, error, use))
+
+
+def _band_cover(wavelength, flux, error, use):
+    """The share of `LEVEL_RANGE`'s width, over the wavelength bins centred in it, that bins any of the spectra fill
+    cover. Unlike the coadd's pixels, which reach halfway to their neighbours, it counts a run of missing pixels as a
+    gap."""
+    centre = np.sqrt(ROW_EDGES[1:] * ROW_EDGES[:-1])
+    band = (centre >= LEVEL_RANGE[0]) & (centre <= LEVEL_RANGE[1])
+    filled = np.zeros(len(centre), bool)
+    for parts in zip(wavelength, flux, error, use):
+        filled |= np.isfinite(series_rows(*parts, ROW_EDGES, MINIMUM_PIXELS)[0])
+    width = np.diff(ROW_EDGES)
+    return float(width[band & filled].sum() / width[band].sum())
 
 
 def _coadd(wavelength, flux, error, use):

@@ -2,7 +2,8 @@
 
 `Model.classify` rebins the spectra (`strider.preprocess`), scores them with the joint spectral fit and the
 time-series network, combines the scores (`strider.posterior`) and adds the derived outputs (`strider.derived`).
-`Model.classify_many` runs a batch, writing results as it goes. See docs/how_it_works.rst.
+`Model.classify_many` runs a batch, writing results as it goes. How it works, in the documentation (docs/ in the
+repository), explains the method.
 """
 
 import contextlib
@@ -28,15 +29,21 @@ import numpy as np
 from . import posterior, registry
 from .io import (
     FLAGS,
+    PEAK_ERROR_NEEDED,
     TRAINING_RANGE_WARNING,
+    UNRELIABLE_WARNING,
     WARNING_CODES,
+    WORKING_SNR_WARNING,
     Classification,
     ProbabilityMapsFile,
     RedshiftCurvesFile,
     ResultsFile,
     Transient,
+    SECOND_REDSHIFT,
+    STATUS_WORDS,
     Spectrum,
     _input_positions,
+    _name,
     _Outcome,
     accumulation,
     input_fingerprint,
@@ -61,8 +68,8 @@ LOW_COVERAGE_ROWS = 68  # bins of 70: spectra filling fewer, by their median, co
 class Model:
     """A trained STRIDER model. Create one with `load_model`.
 
-    Its parts are built when first used. The released model then needs about 4-5 GB of memory (up to 9 GB for a
-    transient with over 100 spectra), so load one model per process.
+    Its parts are built when first used. The released model then needs about 7 GB of memory (8 GB with ``accumulate``,
+    up to 10 GB for a transient with over 100 spectra), so load one model per process.
 
     Attributes
     ----------
@@ -72,6 +79,9 @@ class Model:
         A code that identifies the model's files and settings.
     classes : list of str
         The classes it tells apart.
+    working_snr : dict
+        Each class's working S/N: the S/N per 100 Å from which it was shown to be classified reliably in simulations,
+        None where none was; empty if the model gives none.
     redshift_grid : numpy.ndarray
         The redshifts it gives probabilities at, one per redshift cell.
     device : str
@@ -86,6 +96,7 @@ class Model:
         self.name, self.fingerprint = f"{info['name']}-{info['version']}", info["fingerprint"]
         self.files_sha256 = package.files_sha256
         self.classes = list(info["classes"])
+        self.working_snr = dict(info.get("working_snr", {}))
         self.groups = posterior.class_groups(self.classes)
         self.redshift_grid = package.redshift_grid.astype(np.float64)
         self.widths = posterior.cell_widths(package.redshift_grid)
@@ -134,6 +145,7 @@ class Model:
             self.package.redshift_grid,
             self._trained,
             self.device,
+            no_edge=[self.classes.index(name) for name in self.package.config["fit"].get("no_edge", [])],
         )
 
     @functools.cached_property
@@ -149,8 +161,6 @@ class Model:
             fit["errors"],
             config["fusion"],
             config["derived"],
-            derived["sn_ia_templates"],
-            derived["colour_law"],
             names=derived["names"],
             reference=derived["reference"],
         )
@@ -225,8 +235,8 @@ class Model:
         classes : sequence of str, optional
             The only classes allowed.
         class_prior : mapping of str to float, optional
-            How common each class allowed is, in place of the survey prior's mix; each class keeps its redshift
-            distribution. The values need not sum to 1.
+            How common each class allowed is. It replaces the survey prior's class mix; each class keeps its
+            redshift distribution. The values need not sum to 1.
         redshift_range : tuple of float, optional
             The lowest and highest redshift allowed.
         redshift_prior : numpy.ndarray, optional
@@ -236,7 +246,7 @@ class Model:
         max_spectra : int, optional
             Use only the first this many usable spectra by date, to bound the time; the rest go to ``spectra_dropped``.
         peak_mjd, peak_mjd_error : float, optional
-            A known peak date, in MJD, and its 1σ error in observer-frame days (3 if left out). For SN Ia it is the
+            A known peak date, in MJD, and its 1σ error in observer-frame days; give both. For SN Ia it is the
             B-band maximum. They override any the transient holds.
         peak_mjd_wrong : float, optional
             The chance that the peak date is wrong, spread over every date tried; 0.05 by default.
@@ -279,6 +289,7 @@ class Model:
             "max_spectra": max_spectra,
         }
         result.given = {name: value for name, value in given.items() if value is not None}
+        result._class_prior_given = class_prior is not None  # for the figure's key only
         return result
 
     def classify_first(
@@ -302,7 +313,7 @@ class Model:
         peak_mjd_wrong: float | None = None,
     ) -> dict[int, Classification]:
         """Classify the first usable spectra by date, one `classify` for each number in ``steps``: how the result
-        builds up as the spectra arrive.
+        builds up spectrum by spectrum.
 
         Parameters
         ----------
@@ -376,7 +387,7 @@ class Model:
         peak_mjd_error: float | None = None,
         peak_mjd_wrong: float | None = None,
     ):
-        """Draw the result's figure with how it built up as the spectra arrived (`classify_first`). Needs matplotlib.
+        """Draw the result's figure with how it built up spectrum by spectrum (`classify_first`). Needs matplotlib.
 
         Parameters
         ----------
@@ -484,8 +495,8 @@ class Model:
         peak_mjd_wrong: float | None = None,
         accumulate: bool = False,
     ) -> dict[str, Classification | str]:
-        """Classify many transients, optionally writing the results as the batch goes. docs/running_at_scale.rst
-        explains runs, jobs and workers.
+        """Classify many transients, optionally writing the results as the batch goes. Running many transients, in
+        the documentation (docs/ in the repository), explains runs, jobs and workers.
 
         Parameters
         ----------
@@ -501,7 +512,7 @@ class Model:
         probability_maps, redshift_curves : str or path-like, optional
             Files for the probability maps (HDF5) and the redshift posteriors (qp).
         workers : int
-            Transients classified at once, each in its own process on one CPU core with its own model (about 4-5 GB).
+            Transients classified at once, each in its own process on one CPU core with its own model (about 7 GB).
             In a script, call it under ``if __name__ == "__main__":``.
         classes, class_prior, redshift_range, redshift_prior, host_redshift_outlier : optional
             The priors, as `classify` takes them, for every object.
@@ -512,12 +523,12 @@ class Model:
         keep : bool
             Keep every result in the returned dict; ``False`` keeps only the failures, so memory stays flat.
         job : tuple of int or str, optional
-            Classify only job k of n, as (k, n) or ``"k/n"`` (`strider.runs.in_job`).
+            Classify only job k of n, as (k, n) or ``"k/n"``.
         resume : bool
             Carry on a ``.parquet`` run that stopped, skipping the objects saved; with none, start one.
         source : mapping, optional
-            The input file's ``path``, ``sha256``, ``columns``, ``wavelength_unit`` and ``flux_density``, for the
-            run's record.
+            The input file's ``path``, ``sha256``, ``columns``, ``wavelength_unit`` and ``flux_density``, recorded
+            so that a stopped run can resume.
 
         Returns
         -------
@@ -678,6 +689,7 @@ class Model:
             warnings.warn(f"the build-up could not be computed ({_reason(error)})")
             return None
         result.accumulation = accumulation(steps)
+        result._build_up_classes = [step._ranked()[:3] for _, step in sorted(steps.items())]  # for the report only
         return steps
 
     def _finished(self, result, plots, key, steps=None):
@@ -784,7 +796,7 @@ class Model:
         for key, part, other in parts:
             if output[f"{key}_failure"] is not None:
                 warnings.warn(
-                    f"the {part} could not be used ({output[f'{key}_failure']}); the result uses the {other} alone"
+                    f"the {part} could not be used ({output[f'{key}_failure']}); the result uses only the {other}"
                 )
         return output
 
@@ -795,12 +807,8 @@ class Model:
 
         priors = priors or {}
         training = self.prior["training"]
-        zero = np.where(np.isfinite(training), 0.0, -np.inf)  # a part that failed adds nothing
         fit = output["fit"]
-        free, tied = (
-            (zero, zero) if fit is None else posterior.fit_parts(*fit.evidence, fit.exposure, *self.fit_settings)
-        )
-        series = zero if output["time_series"] is None else output["time_series"]
+        free, tied, series = self._parts(output)
         log_joint = posterior.fuse(free + tied, series, training, *self.weights)
         matched = posterior.match(
             free,
@@ -822,11 +830,20 @@ class Model:
         warned, codes = list(matched["warnings"]), list(matched["warning_codes"])
         peaks = summary["redshift_peaks"]
         if len(peaks) > 1:  # another redshift peak holds 10% of the probability or more (`posterior.redshift_peaks`)
-            warned.append(f"second redshift near z {peaks[1][0]:.2f} ({peaks[1][1]:.0%})")
+            warned.append(SECOND_REDSHIFT.format(redshift=peaks[1][0], probability=peaks[1][1]))
             codes.append("second_redshift")
         if summary["redshift"] < self.training_start[top] - TRAINING_MARGIN:
             warned.append(TRAINING_RANGE_WARNING.format(name=self.classes[top], start=self.training_start[top]))
             codes.append("below_training_range")
+        working = self.working_snr.get(self.classes[top], np.nan)  # NaN where the model gives none
+        if priors.get("classes") is not None and priors["classes"].sum() == 1:
+            working = np.nan  # the one class allowed: given, not found
+        if working is None:
+            warned.append(UNRELIABLE_WARNING.format(name=_name(self.classes[top])))
+            codes.append("no_working_snr")
+        elif found.snr_per_100A < working:  # never with a NaN: none given, or no S/N measured
+            warned.append(WORKING_SNR_WARNING.format(name=_name(self.classes[top]), snr=working))
+            codes.append("below_working_snr")
         if fit is None:
             derived, failures = failed(), {}
         else:  # at the grid redshift nearest the top class's own redshift
@@ -846,6 +863,11 @@ class Model:
         if flags["few_classes_trained"]:  # the classes trained there are too few to compare the best with
             matched |= dict.fromkeys(("class_confidence", "group_confidence"), "not assessed")
         following = matched["next_best_class"]
+        used = (output["time_series"] is not None, fit is not None, fit is not None)
+        network, shape, light_curve = (
+            self.classes[found] if kept and found is not None else None
+            for found, kept in zip(matched["preferred_classes"], used)
+        )
         return Classification(
             model=self.name,
             fingerprint=self.fingerprint,
@@ -865,8 +887,8 @@ class Model:
             log_evidence=summary["log_evidence"],
             trained_classes=[name for name, kept in zip(self.classes, summary["trained_here"]) if kept],
             flags=flags,
-            best_match=(self.classes[matched["best_class"]], matched["best_redshift"]),
-            next_best_class=None if following is None else self.classes[following],
+            closest_match=(self.classes[matched["best_class"]], matched["best_redshift"]),
+            runner_up_class=None if following is None else self.classes[following],
             confidence_gap=matched["confidence_gap"],
             class_confidence=matched["class_confidence"],
             warnings=warned,
@@ -874,9 +896,11 @@ class Model:
             spectrum_mjd=found.mjd.tolist(),
             days_observed=float(found.mjd[-1] - found.mjd[0]),
             snr_per_100A=float(found.snr_per_100A),
-            group=matched["group"],
             group_confidence=matched["group_confidence"],
             group_confidence_gap=matched["group_confidence_gap"],
+            network_class=network,
+            shape_class=shape,
+            light_curve_class=light_curve,
             spectra_dropped=found.dropped,
             redshift_range=summary["redshift_range"],
             warning_codes=[code for code in WARNING_CODES if code in codes or flags.get(code)],
@@ -885,6 +909,16 @@ class Model:
             derived_failures=failures,
             **derived.fields(),
         )
+
+    def _parts(self, output):
+        """The shape, light-curve and network scores (`_evaluate`) as the fusion weighs them, (classes, z) each; a part
+        that failed adds nothing."""
+        zero = np.where(np.isfinite(self.prior["training"]), 0.0, -np.inf)
+        fit = output["fit"]
+        free, tied = (
+            (zero, zero) if fit is None else posterior.fit_parts(*fit.evidence, fit.exposure, *self.fit_settings)
+        )
+        return free, tied, zero if output["time_series"] is None else output["time_series"]
 
     def _derived(self, found, fit, cls, cell, peak_prior=None):
         """The derived outputs at class ``cls`` and grid redshift ``cell`` (indices), and the reason each that raised
@@ -992,8 +1026,7 @@ class _Progress:
         if outcome.peak_memory_mb is not None:
             self.memory = max(self.memory or 0.0, outcome.peak_memory_mb)
         if LOG.isEnabledFor(logging.DEBUG):
-            failed = isinstance(result, str)
-            status = "failed" if failed else result.status
+            status = STATUS_WORDS["failed" if isinstance(result, str) else result.status]
             took = "" if outcome.seconds is None else f" in {_duration(outcome.seconds)}"
             memory = "" if outcome.peak_memory_mb is None else f", peak memory {outcome.peak_memory_mb:.0f} MB"
             LOG.debug("%s: %s%s%s", key, status, took, memory, extra=self._counts())
@@ -1036,6 +1069,8 @@ def _peak_prior(date, error, wrong=None):
 
     if date is None and error is not None:
         raise ValueError("peak_mjd_error needs a peak_mjd")
+    if date is not None and error is None:
+        raise ValueError(f"peak_mjd needs its peak_mjd_error. {PEAK_ERROR_NEEDED}")
     if wrong is not None and not (isinstance(wrong, numbers.Real) and 0 <= wrong < 1):
         raise ValueError(f"peak_mjd_wrong {wrong!r} must be a number from 0 up to 1")
     prior = peak_prior_of(None if date is None else (date, error, wrong))
@@ -1078,7 +1113,7 @@ def _unsaved(pairs, saved):
             )
         if given != saved[str(key)]:
             raise ValueError(
-                f"object {key} differs from the one the stopped run saved: the input changed; write to a new output"
+                f"transient {key} differs from the one the stopped run saved: the input changed; write to a new output"
             )
 
 

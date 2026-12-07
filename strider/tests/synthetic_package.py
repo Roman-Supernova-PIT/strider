@@ -29,6 +29,17 @@ PROFILE = (ROWS / ROW_EDGES[0]) ** -2.25  # the fit's error profile, falling to 
 WITH_TEMPLATES = ("Ia", "IIP", "Ic")  # the classes the joint fit and the comparison have templates of
 NETWORKS = 2
 SERIES_START = 0.5  # the networks' core-collapse classes start here; the training prior's at 0
+# each class's working S/N per 100 Å, ``working_snr`` in ``package.json``, as a real model's
+WORKING_SNR = {
+    "Ia": 1.0,
+    "91bg": 1.0,
+    "Iax": 3.0,
+    "IIP": 2.0,
+    "IIL": 3.0,
+    "IIb": 2.0,
+    "Ib": 2.0,
+    "Ic": 2.0,
+} | dict.fromkeys(("IIn", "Ic-BL", "SLSN", "TDE", "ILOT", "KN", "PISN"))
 
 
 def config():
@@ -57,14 +68,7 @@ def config():
         "fit": SETTINGS,
         "inputs": INPUT_SETTINGS,
         "derived": DERIVED
-        | {
-            "template_av": 0.1,
-            "colour_spread": {"Ia": 0.0, "IIP": 0.3, "Ic": 0.5},
-            "colour_spread_default": 0.4,
-            "sn_ia_x1": [-1.0, 0.0, 1.0],
-            "range_scale": {"peak_mjd": {"default": 1.0, "IIP": 1.2}, "sn_ia_x1": 1.0, "sn_ia_c": {"default": 1.0}},
-            "noise_scale_range": [[0.8, 1.1], [0.65, 1.35]],
-        },
+        | {"range_scale": {"peak_mjd": {"default": 1.0, "IIP": 1.2}}, "noise_scale_range": [[0.8, 1.1], [0.65, 1.35]]},
     }
 
 
@@ -119,17 +123,13 @@ def fit_templates():
     }
 
 
-def salt_templates():
-    """The SN Ia templates for the stretch: three, each the fit's first SN Ia template scaled in flux by 1 + 0.05 x1."""
-    library = fit_templates()
-    first = (library["cls"] == 0) & (library["template"] == 0)
-    rest = np.concatenate([library["rest"][first] * (1.0 + 0.05 * x1) for x1 in (-1.0, 0.0, 1.0)])
-    count = int(first.sum())
-    return library | {
-        "cls": np.zeros(3 * count, int),
-        "template": np.repeat(np.arange(3), count),
-        "bin": np.tile(library["bin"][first], 3),
-        "rest": rest.astype(np.float32),
+def prism():
+    """The prism's native pixels and resolution, which a package's fit_templates.npz may add: pixels equal in ln λ,
+    two or three in each wavelength bin, and R falling from 150 to 75."""
+    edges = np.geomspace(7598.0, 17766.0, 189)
+    return {
+        "native": np.array([edges[:-1], edges[1:]]),
+        "resolution": np.array([[8758.2, 11631.0, 15446.1], [150.0, 100.0, 75.0]]),
     }
 
 
@@ -255,10 +255,6 @@ def package_files():
         "comparison_templates.npz": _npz_bytes(comparison_templates()),
         "time_series_priors.npy": _npy_bytes(series_priors()),
         "time_series_error_profile.npy": _npy_bytes(0.9 * PROFILE),
-        "salt_templates.npz": _npz_bytes(salt_templates()),
-        "salt_colour_law.npz": _npz_bytes(
-            {"wave": np.linspace(1500.0, 26000.0, 400), "colorlaw": np.linspace(1.5, -1.0, 400)}
-        ),
         "template_names.json": _json_bytes(template_names()),
         "match_reference.npz": _npz_bytes(match_reference()),
         "model_config.json": _json_bytes(config()),
@@ -289,6 +285,7 @@ def finished(files, info=None):
             "prior_measure": model["redshift_prior"],
         },
         "provenance": {},
+        "working_snr": WORKING_SNR,
     }
     files["package.json"] = _json_bytes(info | {"fingerprint": fingerprint(settings, digests)})
     files["MODEL_CARD.md"] = f"# {NAME} (version {VERSION})\n\nA synthetic model for the tests.\n".encode()

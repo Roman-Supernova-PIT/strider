@@ -1,5 +1,5 @@
 """The derived outputs on the fit's small synthetic library: the peak date and phases, the closest templates, the
-match quality, the SN Ia stretch and colour, and the host's dust, with their rules and statuses."""
+match quality and the noise scale, with their rules and statuses."""
 
 import dataclasses
 
@@ -26,16 +26,9 @@ from strider.tests.test_spectral_fit import (  # noqa: E402
 
 NAMES = ["Ia", "IIP", "IIn"]  # the third has no templates
 FUSION = {"fit_weight": 0.35, "free_brightness_ratio": 0.6, "exposure_scale": 1e6}  # I is about 3e5 here
-CONFIG = {
-    "template_av": 0.0,
-    "colour_spread": {"IIP": 0.3},
-    "colour_spread_default": 0.4,
-    "sn_ia_x1": [-1.0, 1.0],
-    "noise_scale_range": [[0.8, 1.1], [0.65, 1.35]],
-}
+CONFIG = {"noise_scale_range": [[0.8, 1.1], [0.65, 1.35]]}
 PEAK = 60003.0
 REST_PHASES = np.array([-8.0, 0.0, 9.0, 21.0, 40.0])
-LAW = {"wave": np.linspace(1500.0, 26000.0, 400), "colorlaw": np.linspace(1.5, -1.0, 400)}  # a colour law of sorts
 
 
 def templates():
@@ -54,11 +47,6 @@ def templates():
         edges=EDGES,
         wave=WAVE,
     )
-
-
-def sn_ia_templates(library):
-    first = library["cls"] == 0
-    return {key: value[first] if key in ("cls", "template", "bin", "rest") else value for key, value in library.items()}
 
 
 def inputs():
@@ -80,10 +68,10 @@ def inputs():
     return templates(), curves, errors, np.ones(len(WAVE)), GRID, trained
 
 
-def make(cls, template, av=0.0, snr=40.0, seed=5):
-    """Five spectra of one template at the true grid redshift, peaking at MJD PEAK, with an extra A_V of host dust."""
+def make(cls, template, snr=40.0, seed=5):
+    """Five spectra of one template at the true grid redshift, peaking at MJD PEAK."""
     z = float(GRID[TRUE_CELL])
-    rest = spectrum(cls, template) * 10 ** (-0.4 * av * dm.ccm89(np.exp(REST_GRID), dm.DUST_RV))
+    rest = spectrum(cls, template)
     rows = sf.template_rows(rest[None].astype(np.float32), REST_GRID, [z])[0, 0]
     clean = snr * light_curve(cls, REST_PHASES)[:, None] * rows[None]
     noise = np.random.default_rng(seed).standard_normal(clean.shape)
@@ -103,21 +91,12 @@ def derived_outputs(model, transient, cls, snr=10.0):
 def model():
     pieces = inputs()
     fit = sf.JointFit(*pieces)
-    return fit, dm.Derived(fit, NAMES, pieces[1], pieces[2], FUSION, CONFIG, sn_ia_templates(pieces[0]), LAW)
+    return fit, dm.Derived(fit, NAMES, pieces[1], pieces[2], FUSION, CONFIG)
 
 
 @pytest.fixture(scope="module")
 def sn_ia(model):
     return derived_outputs(model, make(0, 1), 0)
-
-
-def test_ccm89_is_one_at_v_and_one_over_r_v_from_b_to_v():
-    assert dm.ccm89(1e4 / 1.82, 3.1) == pytest.approx(1.0, abs=1e-12)
-    assert dm.ccm89(4400.0, 3.1) - dm.ccm89(5500.0, 3.1) == pytest.approx(1 / 3.1, abs=0.01)
-    for x in (1.1, 3.3, 5.9, 8.0):  # continuous where its pieces meet
-        assert dm.ccm89(1e4 / (x - 1e-9), 3.1) == pytest.approx(dm.ccm89(1e4 / (x + 1e-9), 3.1), abs=1e-3)
-    with pytest.raises(ValueError, match="1000 to 33,333"):
-        dm.ccm89([900.0], 3.1)
 
 
 def test_the_rank_p_value_counts_the_reference_scores_at_least_as_high_and_the_score_itself():
@@ -128,41 +107,15 @@ def test_the_rank_p_value_counts_the_reference_scores_at_least_as_high_and_the_s
     assert dm.rank_p_value(reference, np.nan) == 1.0
 
 
-def test_a_flat_likelihood_gives_the_exponential_prior_on_the_absolute_a_v():
-    for spread in (0.0, 0.4):
-        av, p = dm._av_posterior(np.zeros(len(dm.DUST_GRID)), dm.DUST_GRID, 0.1, 1.0, spread)
-        assert av[0] == pytest.approx(0.0) and p.sum() == pytest.approx(1.0)
-        assert np.allclose(np.log(p[1:] / p[:-1]), -dm.DUST_STEP, atol=1e-9)
-
-
-def test_the_a_v_posterior_stays_level_beyond_the_grid_where_the_likelihood_turns_up_at_its_ends():
-    grid = dm.DUST_GRID
-    loglike = -100 * (grid - 0.8) ** 2
-    loglike[[0, -1]] = loglike[[1, -2]] + 8  # small upturns, but the spline's end slopes rise outward steeply
-    for spread in (0.2, 0.4):
-        av, p = dm._av_posterior(loglike, grid, 0.0, 1.0, spread)
-        assert np.isfinite(p).all() and p.sum() == pytest.approx(1.0)
-        assert 0.5 < av[np.argmax(p)] < 0.9 and p[av < 0.1].sum() < 0.05 and p[av > 2].sum() < 1e-3
-
-
-def test_the_grid_summary_reads_the_mean_and_68_percent_range_of_each_axis():
-    x1, c = np.linspace(-3, 3, 241), np.linspace(-0.3, 0.5, 321)
-    loglike = -0.5 * ((x1[None] - 0.5) / 0.4) ** 2 - 0.5 * ((c[:, None] - 0.1) / 0.05) ** 2
-    (m1, lo1, hi1), (mc, loc, hic) = dm._grid_summary(loglike, x1, c)
-    assert m1 == pytest.approx(0.5, abs=1e-6) and hi1 - lo1 == pytest.approx(0.8, rel=0.01)
-    assert mc == pytest.approx(0.1, abs=1e-6) and hic - loc == pytest.approx(0.1, rel=0.01)
-
-
-def test_the_outputs_are_classification_fields_and_set_four_flags():
+def test_the_outputs_are_classification_fields_and_set_three_flags():
     names = {item.name for item in dataclasses.fields(Classification)}
     assert set(dm.DerivedOutputs().fields()) <= names and "errors_mismatch" not in dm.DerivedOutputs().fields()
-    assert set(dm.DerivedOutputs().flags) == {"peak_unreliable", "poor_match", "dusty", "errors_mismatch"}
+    assert set(dm.DerivedOutputs().flags) == {"peak_unreliable", "poor_match", "errors_mismatch"}
     out = dm.failed()
-    assert out.sn_ia_status == out.ebv_status == "not measured: joint fit failed"
     assert out.match_quality == "not assessed: joint fit failed" and not any(out.flags.values())
 
 
-def test_an_sn_ia_gives_its_peak_date_phases_template_and_stretch(sn_ia, model):
+def test_an_sn_ia_gives_its_peak_date_phases_and_templates(sn_ia, model):
     z = float(GRID[TRUE_CELL])
     assert sn_ia.derived_class == "Ia" and sn_ia.derived_redshift == pytest.approx(z)
     up, down = sn_ia.peak_mjd_err_high, sn_ia.peak_mjd_err_low
@@ -174,9 +127,6 @@ def test_an_sn_ia_gives_its_peak_date_phases_template_and_stretch(sn_ia, model):
         assert (high, low) == pytest.approx((down / (1 + z), up / (1 + z)))
     (name, weight), *_ = sn_ia.closest_templates
     assert name == "Ia template 1" and weight > 0.5 and len(sn_ia.closest_templates) == 2
-    assert sn_ia.sn_ia_status == "measured" and sn_ia.sn_ia_x1 > 0 and abs(sn_ia.sn_ia_c) < 0.1
-    assert sn_ia.sn_ia_x1_err_low > 0 and sn_ia.sn_ia_x1_err_high >= 0  # at the grid's top, x1 can be its range's end
-    assert sn_ia.ebv_status == "not measured: SN Ia" and sn_ia.ebv is None
     assert sn_ia.match_quality == "not assessed: no reference"
 
 
@@ -184,74 +134,21 @@ def test_the_outputs_do_not_depend_on_the_flux_unit(model, sn_ia):
     mjd, flux, error = make(0, 1)
     exact = derived_outputs(model, (mjd, flux * 2.0**-56, error * 2.0**-56), 0)  # a power of two changes no digit
     again = derived_outputs(model, (mjd, flux * 1e-17, error * 1e-17), 0)
-    for name, within in (("peak_mjd", 5e-3), ("sn_ia_x1", 1e-3), ("sn_ia_c", 5e-3)):  # 32-bit floats in the fit
-        assert getattr(exact, name) == getattr(sn_ia, name)
-        assert getattr(again, name) == pytest.approx(getattr(sn_ia, name), abs=within)
+    assert exact.peak_mjd == sn_ia.peak_mjd
+    assert again.peak_mjd == pytest.approx(sn_ia.peak_mjd, abs=5e-3)  # 32-bit floats in the fit
 
 
 def test_named_templates_and_the_scaled_ranges(model, sn_ia):
     fit, derived = model
-    library, curves, errors, *_ = inputs()
-    config = CONFIG | {"range_scale": {"peak_mjd": {"default": 3.0, "Ia": 2.0}, "sn_ia_x1": 0.5}}
-    wider = dm.Derived(
-        fit, NAMES, curves, errors, FUSION, config, sn_ia_templates(library), LAW, names={1: "SN 2011fe"}
-    )
+    _, curves, errors, *_ = inputs()
+    config = CONFIG | {"range_scale": {"peak_mjd": {"default": 3.0, "Ia": 2.0}, "sn_ia_x1": 0.5}}  # others ignored
+    wider = dm.Derived(fit, NAMES, curves, errors, FUSION, config, names={1: "SN 2011fe"})
     out = derived_outputs((fit, wider), make(0, 1), 0)
-    assert out.closest_templates[0][0] == "SN 2011fe"
-    for name, factor in (("peak_mjd", 2.0), ("sn_ia_x1", 0.5), ("sn_ia_c", 1.0)):
-        errors = [getattr(sn_ia, f"{name}_err_{side}") for side in ("high", "low")]
-        assert getattr(out, name) == getattr(sn_ia, name)
-        assert [getattr(out, f"{name}_err_{side}") for side in ("high", "low")] == pytest.approx(
-            [factor * error for error in errors]
-        )
+    assert out.closest_templates[0][0] == "SN 2011fe" and out.peak_mjd == sn_ia.peak_mjd
+    assert [out.peak_mjd_err_high, out.peak_mjd_err_low] == pytest.approx(
+        [2 * sn_ia.peak_mjd_err_high, 2 * sn_ia.peak_mjd_err_low]
+    )
     assert out.phase_err_high == pytest.approx([2 * error for error in sn_ia.phase_err_high])
-
-
-def test_host_dust_is_found_in_a_reddened_transient_and_not_in_a_clean_one(model):
-    dusty = derived_outputs(model, make(1, 0, av=1.2), 1)
-    clean = derived_outputs(model, make(1, 0), 1)
-    assert dusty.ebv_status == clean.ebv_status == "measured" and dusty.sn_ia_status == "not measured: not SN Ia"
-    assert dusty.ebv - dusty.ebv_err_low < 1.2 / 3.1 < dusty.ebv + dusty.ebv_err_high
-    assert dusty.p_dusty >= 0.9 and dusty.flags["dusty"] and not dusty.ebv_upper_limit
-    assert clean.ebv_upper_limit and not clean.flags["dusty"]
-    assert clean.ebv + clean.ebv_err_high < dusty.ebv - dusty.ebv_err_low
-
-
-def test_the_class_colour_spread_widens_the_dust_range(model):
-    fit, derived = model
-    transient = make(1, 0, av=1.2)
-    narrow = derived_outputs(model, transient, 1)
-    derived.colour_spread["IIP"] = 0.8
-    try:
-        wide = derived_outputs(model, transient, 1)
-    finally:
-        derived.colour_spread["IIP"] = CONFIG["colour_spread"]["IIP"]
-    assert wide.ebv_err_high + wide.ebv_err_low > narrow.ebv_err_high + narrow.ebv_err_low
-
-
-def test_dust_is_not_measured_for_some_classes_or_below_s_n_1(model):
-    fit, derived = model
-    mjd, flux, error = make(1, 0)
-    prepared = fit.prepare(mjd, flux, error)
-    exposure = fit.exposure(prepared)
-    assert derived.host_dust(prepared, 1, TRUE_CELL, exposure, 0.5) == {"ebv_status": "not measured: S/N below 1"}
-    assert derived.host_dust(prepared, 1, TRUE_CELL, exposure, np.nan) == {"ebv_status": "not measured: no S/N"}
-    assert derived.host_dust(prepared, 2, TRUE_CELL, exposure, 10.0) == {"ebv_status": "not measured: class"}
-    derived.classes[1] = "SLSN"
-    try:
-        assert derived.host_dust(prepared, 1, TRUE_CELL, exposure, 10.0) == {"ebv_status": "not measured: class"}
-    finally:
-        derived.classes[1] = "IIP"
-
-
-def test_the_sn_ia_stretch_and_colour_are_not_measured_below_s_n_1(model):
-    fit, derived = model
-    mjd, flux, error = make(0, 1)
-    prepared = fit.prepare(mjd, flux, error)
-    exposure = fit.exposure(prepared)
-    assert derived.sn_ia_readout(prepared, 0, TRUE_CELL, exposure, 0.5) == {"sn_ia_status": "not measured: S/N below 1"}
-    assert derived.sn_ia_readout(prepared, 0, TRUE_CELL, exposure, np.nan) == {"sn_ia_status": "not measured: no S/N"}
-    assert derived.sn_ia_readout(prepared, 0, TRUE_CELL, exposure, 1.0)["sn_ia_status"] == "measured"
 
 
 def test_a_class_without_templates_has_no_peak_date_and_no_templates(model):
@@ -285,7 +182,7 @@ def test_the_match_is_poor_when_it_fits_worse_than_the_reference_and_names_the_p
     # the template error's allowance makes the right template fit better than the noise alone would
     assert -20 < spectra < 0 and np.isfinite(light_curve_score)
 
-    def quality(spectra_scores, light_curve_scores, snr=10.0, group="hydrogen-rich SN II", band_snr=12.0):
+    def quality(spectra_scores, light_curve_scores, snr=10.0, group="SN II", band_snr=12.0):
         n = len(spectra_scores)
         reference = {"spectra": spectra_scores, "light_curve": light_curve_scores, "snr": np.full(n, band_snr)}
         derived.reference = dm._reference(reference | {"group": np.full(n, group)})
@@ -323,7 +220,7 @@ def test_one_part_alone_sets_the_match_undoubled_and_with_neither_it_is_not_asse
         "spectra": np.linspace(-50, spectra - 1, n),  # all fit better
         "light_curve": np.linspace(-50, 50, n),
         "snr": np.full(n, 12.0),
-        "group": np.full(n, "hydrogen-rich SN II"),
+        "group": np.full(n, "SN II"),
     }
     derived.reference = dm._reference(reference)
     try:
@@ -332,6 +229,7 @@ def test_one_part_alone_sets_the_match_undoubled_and_with_neither_it_is_not_asse
             "match_quality": "poor",
             "match_quality_p": pytest.approx(1 / 101),
             "match_quality_part": "spectra",
+            "match_quality_group": "SN II",
         }
         assert derived.match_quality(*found["few"][1]) == {"match_quality": "not assessed: insufficient coverage"}
     finally:
@@ -340,7 +238,7 @@ def test_one_part_alone_sets_the_match_undoubled_and_with_neither_it_is_not_asse
 
 def test_the_match_is_ranked_within_its_s_n_band_and_its_answer_s_class_group(model):
     fit, derived = model
-    mjd, flux, error = make(1, 0)  # class 1 is IIP, of the group hydrogen-rich SN II
+    mjd, flux, error = make(1, 0)  # class 1 is IIP, of the group SN II
     prepared = fit.prepare(mjd, flux, error)
     exposure = fit.exposure(prepared)
     free, tied = fit.key_scans(prepared, [TRUE_CELL])[:, 0]
@@ -351,20 +249,26 @@ def test_the_match_is_ranked_within_its_s_n_band_and_its_answer_s_class_group(mo
         "spectra": np.r_[below, above, below[:40], above[:10]],
         "light_curve": np.full(3 * n, np.nan),
         "snr": np.r_[np.full(2 * n, 12.0), np.full(n, 5.0)],
-        "group": np.r_[np.full(n, "hydrogen-rich SN II"), np.full(n, "SN Ia"), np.full(n, "hydrogen-rich SN II")],
+        "group": np.r_[np.full(n, "SN II"), np.full(n, "SN Ia"), np.full(n, "SN II")],
     }
 
-    def p_value(reference, snr):
+    def quality(reference, snr):
         derived.reference = dm._reference(reference)
         try:
-            return derived.match_quality(prepared, 1, TRUE_CELL, free, tied, exposure, snr)["match_quality_p"]
+            return derived.match_quality(prepared, 1, TRUE_CELL, free, tied, exposure, snr)
         finally:
             derived.reference = None
 
+    def p_value(reference, snr):
+        return quality(reference, snr)["match_quality_p"]
+
     assert p_value(reference, 12.0) == pytest.approx(2 / (n + 1))  # among its own group in its band
+    assert quality(reference, 12.0)["match_quality_group"] == "SN II"
     assert p_value(reference, 5.0) == pytest.approx(22 / (n + 1))  # in another band
     few = {key: value[40:] for key, value in reference.items()}  # 10 of its group: the whole band
-    assert p_value(few, 12.0) == 1.0
+    assert p_value(few, 12.0) == 1.0 and quality(few, 12.0)["match_quality_group"] == "all"
+    former = reference | {"group": np.where(reference["group"] == "SN II", "hydrogen-rich SN II", "SN Ia")}
+    assert p_value(former, 12.0) == p_value(reference, 12.0)  # as packages before 0.5.0 name the group
 
 
 def test_the_cell_scored_is_the_one_asked_for_and_the_outputs_are_plain_python(model, sn_ia):
@@ -401,7 +305,7 @@ def test_the_noise_scale_is_the_spectra_s_median_and_flags_errors_that_do_not_ma
         prepared = fit.prepare(mjd, flux, np.full_like(flux, told))
         free, tied = fit.key_scans(prepared, [TRUE_CELL])[:, 0]
         out = derived.noise_scale(prepared, 0, TRUE_CELL, free, tied, fit.exposure(prepared), 2.0)
-        assert out["errors_mismatch"] == mismatch and (out["noise_scale"] > 1.5) == mismatch
+        assert out["errors_mismatch"] == mismatch and (out["error_scale"] > 1.5) == mismatch
     assert derived.noise_scale(prepared, 0, TRUE_CELL, free, tied, fit.exposure(prepared), np.nan) == {}
     assert derived.noise_scale(prepared, 2, TRUE_CELL, free, tied, fit.exposure(prepared), 2.0) == {}
 
@@ -412,9 +316,9 @@ def test_an_output_that_raises_is_not_measured_and_the_others_stand(model, monke
     prepared = fit.prepare(mjd, flux, error)
 
     def broken(*args):
-        raise ValueError("no dust today (faked)")
+        raise ValueError("no match today (faked)")
 
-    monkeypatch.setattr(derived, "sn_ia_readout", broken)
+    monkeypatch.setattr(derived, "match_quality", broken)
     out, failures = derived(prepared, mjd, 0, TRUE_CELL, fit.exposure(prepared), 10.0)
-    assert failures == {"SN Ia stretch and colour": "ValueError: no dust today (faked)"}
-    assert out.sn_ia_status == "not measured: error" and out.peak_mjd is not None and out.closest_templates
+    assert failures == {"match quality": "ValueError: no match today (faked)"}
+    assert out.match_quality == "not assessed: error" and out.peak_mjd is not None and out.closest_templates

@@ -54,11 +54,15 @@ def test_a_spectrum_with_fewer_than_20_rows_is_dropped_and_reported():
     found = rows(wavelength, flux, [error[0], short, error[2]], mjd)
     assert found.used.tolist() == [0, 2]
     assert found.dropped == {1: "fills fewer than 20 of the 70 wavelength bins from 7600 to 17800 Å"}
-    with pytest.raises(ValueError, match="no spectrum fills 20 of the 70 wavelength bins"):
+    wide = (
+        r"no spectrum fills 20 of the 70 wavelength bins from 7600 to 17800 Å \(are the pixels wider than the bins\?\)"
+    )
+    with pytest.raises(ValueError, match=wide):
         rows([wavelength[1]], [flux[1]], [short], [mjd[1]])
     for unit in (1e-4, 1e4):  # microns, and Å read as microns
-        with pytest.raises(ValueError, match=r"all outside that range: check their unit \(--wavelength-unit"):
+        with pytest.raises(ValueError, match=r"all outside that range: check their unit \(--wavelength-unit") as raised:
             rows([wavelength[0] * unit], [flux[0]], [error[0]], [mjd[0]])
+        assert "pixels wider" not in str(raised.value)
     with pytest.raises(ValueError, match="errors are required"):
         rows(wavelength, flux, None, mjd)
 
@@ -173,6 +177,21 @@ def test_spectra_covering_less_than_90_percent_of_1_to_1_6_microns_have_no_snr_p
     short = wavelength < 13000.0
     assert np.isnan(snr_per_100A([wavelength[short]], [flux[short]], [error[short]], [np.ones(short.sum(), bool)]))
     assert snr_per_100A(*zip(*halves)) == pytest.approx(whole, rel=1e-3)  # the red half's pixels are kept
+
+
+def test_a_run_of_missing_pixels_is_a_gap_in_the_coverage_that_its_neighbours_do_not_bridge():
+    rng = np.random.default_rng(6)
+    wavelength = np.geomspace(7400.0, 18300.0, 300)
+    flux, error = 2.0 + rng.normal(size=300), np.full(300, 1.0)
+    kept = (wavelength < 11000.0) | (wavelength > 14000.0)  # half of 1.0-1.6 µm left out, not masked
+    assert np.isfinite(snr_per_100A([wavelength], [flux], [error], [np.ones(300, bool)]))
+    assert np.isnan(snr_per_100A([wavelength[kept]], [flux[kept]], [error[kept]], [np.ones(kept.sum(), bool)]))
+    other = (wavelength < 12000.0) | (wavelength > 13000.0)  # another spectrum fills most of the gap
+    both = [(wavelength[m], flux[m], error[m], np.ones(m.sum(), bool)) for m in (kept, other)]
+    assert np.isnan(snr_per_100A(*zip(*both)))  # 1.2-1.3 µm is still missing: 85% of the bins covered
+    other = wavelength > 10500.0
+    both = [(wavelength[m], flux[m], error[m], np.ones(m.sum(), bool)) for m in (kept, other)]
+    assert np.isfinite(snr_per_100A(*zip(*both)))
 
 
 def test_the_rows_give_the_snr_per_100A_of_the_spectra_used():

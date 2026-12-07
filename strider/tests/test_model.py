@@ -15,7 +15,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 
 import strider  # noqa: E402
 from strider import posterior  # noqa: E402
-from strider.io import FLAGS, Spectrum, Transient, _name, read_spectra, write_spectra  # noqa: E402
+from strider.io import FLAGS, Spectrum, Transient, _name, _percent, read_spectra, write_spectra  # noqa: E402
 from strider.preprocess import network_rows, rows, transient_level  # noqa: E402
 from strider.tests.synthetic_package import ARCHIVE, CLASSES, package_files, write_directory  # noqa: E402
 
@@ -34,8 +34,8 @@ def lists(transient):
 
 
 def test_the_classes_are_the_package_s_own_names_and_their_groups(model):
-    assert model.classes == CLASSES and model.groups[3:7] == ["hydrogen-rich SN II"] * 3 + ["stripped-envelope"]
-    assert model.groups[:3] == ["SN Ia", "peculiar SN Ia", "peculiar SN Ia"] and model.groups[-1] == "rare classes"
+    assert model.classes == CLASSES and model.groups[3:7] == ["SN II"] * 3 + ["Stripped-envelope"]
+    assert model.groups[:3] == ["SN Ia", "Peculiar Ia", "Peculiar Ia"] and model.groups[-1] == "Rare"
     assert model.training_start[CLASSES.index("IIn")] == pytest.approx(
         model.redshift_grid[model.redshift_grid >= 0.5][0]
     )
@@ -57,7 +57,7 @@ def test_one_transient(model):
     assert (result.redshift, result.redshift_probability) == result.redshift_peaks[0]
     assert [p for _, p in result.redshift_peaks] == sorted((p for _, p in result.redshift_peaks), reverse=True)
     assert ("second_redshift" in result.warning_codes) == (len(result.redshift_peaks) > 1)
-    assert not result.flags["low_coverage"] and np.isfinite(result.noise_scale)
+    assert not result.flags["low_coverage"] and np.isfinite(result.error_scale)
     assert result.class_redshifts["Ia"] == result.redshift_given("Ia").redshift
     assert result.log_evidence.shape == result.class_redshift_posterior.shape
     assert result.days_observed > 0 and np.isfinite(result.snr_per_100A)
@@ -119,7 +119,7 @@ def test_a_part_that_fails_leaves_the_other_and_says_why(model, monkeypatch, tmp
 
     monkeypatch.setattr(model.joint_fit, "fit", refuse)
     with pytest.warns(
-        UserWarning, match=r"the joint spectral fit could not be used .*; the result uses the time-series network"
+        UserWarning, match=r"the joint spectral fit could not be used .*; the result uses only the time-series network"
     ):
         alone = model.classify(transient)
     series = model._evaluate(found)["time_series"]
@@ -418,9 +418,11 @@ def test_a_transient_or_a_table_gives_the_result_of_its_arrays_and_prints_its_re
     assert (found.top_class, found.top_probability, found.second_class) == (*ranked[0], ranked[1][0])
     report = found.report("my transient").splitlines()
     assert str(found) == found.summary()
-    assert all(len(line) <= 79 for line in report) and report[0] == "my transient"
-    assert [line[:17].strip() for line in report[1:6]] == ["Class", "Redshift", "Peak date", "Confidence", "Data"]
-    assert report[5] == f"  Data           11 spectra      over 100 days, S/N {found.snr_per_100A:.1f} per 100 A"
+    assert all(len(line) <= 80 for line in report) and report[0] == "my transient"
+    labels = ["Class", "Group", "Redshift", "Peak date", "Confidence", "Data"]
+    assert [line[:17].strip() for line in report[1:8] if line[:17].strip()] == labels
+    data = f"  Data           11 spectra      over 100 days observed, S/N {found.snr_per_100A:.1f} per 100 A"
+    assert data in report
     assert repr(found) == f"<Classification {ranked[0][0]} {100 * ranked[0][1]:.0f}%, z {found.redshift:.2f}>"
     with pytest.raises(ValueError, match="give a table with one row per pixel"):
         model.classify(lists(transient)[0])
@@ -444,19 +446,173 @@ def test_the_class_confidence_and_its_group_are_read_before_any_prior(model):
     score = np.where(np.isfinite(model.prior["training"]), a * (free + tied) + w * output["time_series"], -np.inf)
     top = score.max(1)
     best = int(np.argmax(top))
-    assert result.best_match[0] == CLASSES[best]
+    assert result.closest_match[0] == CLASSES[best]
     assert result.confidence_gap == pytest.approx(top[best] - np.delete(top, best).max(), abs=1e-9)
     outside = [n for n, group in enumerate(model.groups) if group != model.groups[best]]
-    assert result.group == model.groups[best]
     assert result.group_confidence_gap == pytest.approx(top[best] - top[outside].max(), abs=1e-9)
     assert result.group_confidence_gap >= result.confidence_gap
+    level = "high" if result.group_confidence_gap >= 5 else "medium" if result.group_confidence_gap >= 2 else "low"
+    assert result.group_confidence == level
+    inside = np.isfinite(posterior.redshift_range_log_prior(model.redshift_grid, 0.9, 1.5))
+    ranged = model.classify(transient, classes=["Ia", "91bg", "IIL", "Ib"], redshift_range=(0.9, 1.5))
+    kept = np.where(np.isin(CLASSES, ["Ia", "91bg", "IIL", "Ib"])[:, None] & inside, score, -np.inf).max(1)
+    best = int(np.argmax(kept))
+    outside = [n for n, group in enumerate(model.groups) if group != model.groups[best]]
+    assert ranged.closest_match[0] == CLASSES[best]
+    assert ranged.group_confidence_gap == pytest.approx(kept[best] - kept[outside].max(), abs=1e-9)
     one = model.classify(transient, classes=["IIP"])
-    assert one.next_best_class is None and np.isnan(one.confidence_gap) and np.isnan(one.group_confidence_gap)
+    assert one.runner_up_class is None and np.isnan(one.confidence_gap) and np.isnan(one.group_confidence_gap)
     assert one.class_confidence == one.group_confidence == "not assessed"
     json.dumps(one.to_dict(), allow_nan=False)
     sn2 = model.classify(transient, classes=["IIP", "IIL", "IIn"])
-    assert sn2.group == "hydrogen-rich SN II" and np.isnan(sn2.group_confidence_gap)
+    assert sn2.group == "SN II" and sn2.group_probability == pytest.approx(1.0) and np.isnan(sn2.group_confidence_gap)
     assert sn2.group_confidence == "not assessed"
+
+
+def test_each_score_prefers_its_own_best_class_where_its_part_was_used(model, monkeypatch):
+    transient = strider.load_example()
+    output = model._evaluate(rows(*lists(transient)))
+    free, tied = posterior.fit_parts(*output["fit"].evidence, output["fit"].exposure, *model.fit_settings)
+    inside = np.isfinite(posterior.redshift_range_log_prior(model.redshift_grid, 0.9, 1.5))
+
+    def best(score, allowed=True):  # each class at its own best redshift, on the trained cells allowed
+        kept = np.where(np.isfinite(model.prior["training"]) & allowed, score, -np.inf)
+        return CLASSES[int(np.argmax(kept.max(1)))]
+
+    result = model.classify(transient)
+    found = (result.network_class, result.shape_class, result.light_curve_class)
+    assert found == (best(output["time_series"]), best(free), best(tied))
+    chosen = ["Ia", "91bg", "IIL", "Ib"]
+    allowed = np.isin(CLASSES, chosen)[:, None] & inside
+    ranged = model.classify(
+        transient,
+        classes=chosen,
+        redshift_range=(0.9, 1.5),
+        class_prior={"Ia": 1.0, "91bg": 1.0, "IIL": 1.0, "Ib": 1e6},
+    )
+    found = (ranged.network_class, ranged.shape_class, ranged.light_curve_class)
+    assert found == (best(output["time_series"], allowed), best(free, allowed), best(tied, allowed))  # no prior
+
+    def refuse(*args):
+        raise ValueError("no row is usable (faked)")
+
+    monkeypatch.setattr(model.joint_fit, "fit", refuse)
+    with pytest.warns(UserWarning, match="the joint spectral fit could not be used"):
+        alone = model.classify(transient)
+    assert (alone.network_class, alone.shape_class, alone.light_curve_class) == (result.network_class, None, None)
+    assert "  Scores         Network         Shape           Light curve" in alone.report().splitlines()
+    assert (
+        alone.report().splitlines().count(f"                 {_name(result.network_class):<16}not used        not used")
+        == 1
+    )
+
+
+def test_the_group_probabilities_sum_the_class_probabilities(model):
+    result = model.classify(strider.load_example(batch=True)["a_masked_block"])
+    assert list(result.group_probabilities) == ["SN Ia", "Peculiar Ia", "SN II", "Stripped-envelope", "Rare"]
+    for group, probability in result.group_probabilities.items():
+        members = [p for p, name in zip(result.class_probabilities.values(), model.groups) if name == group]
+        assert probability == pytest.approx(sum(members), rel=1e-12)
+    assert sum(result.group_probabilities.values()) == pytest.approx(1.0)
+    assert result.group == max(result.group_probabilities, key=result.group_probabilities.get)
+    assert result.group_probability == result.group_probabilities[result.group]
+    assert result.group != model.groups[CLASSES.index(result.closest_match[0])]  # SN Ia most likely, IIP the closest
+    assert result.summary().splitlines()[2] == f"  Group          SN Ia           {_percent(result.group_probability)}"
+    assert f"most likely overall: {_name(result.top_class)}" in result.summary()
+
+
+def test_a_top_class_below_its_working_s_n_or_with_none_is_warned_of(model, tmp_path, monkeypatch):
+    from strider import model as module
+    from strider.package import _read_files
+
+    batch = strider.load_example(batch=True)
+    unmeasured = model.classify(batch["a_masked_block"])  # its spectra cover too little of 1.0-1.6 µm
+    assert np.isnan(unmeasured.snr_per_100A) and "below_working_snr" not in unmeasured.warning_codes
+    assert "over 3 days observed, S/N not measured" in unmeasured.summary()
+    measured = module.rows
+    monkeypatch.setattr(module, "rows", lambda *args: replace(measured(*args), snr_per_100A=0.0))
+    faint = model.classify(batch["a_masked_block"])  # SN Ia at S/N 0.0, below its 1
+    assert faint.top_class == "Ia" and faint.snr_per_100A < model.working_snr["Ia"] == 1.0
+    assert "SN Ia classified reliably only from S/N 1 per 100 Å in simulations" in faint.warnings
+    assert "below_working_snr" in faint.warning_codes and "no_working_snr" not in faint.warning_codes
+    joined = " ".join(line.strip() for line in faint.summary().splitlines())  # the warning wraps
+    assert "SN Ia classified reliably only from S/N 1 per 100 A in simulations" in joined
+    for given in (["Ia"], ["SLSN"]):  # one class allowed: given, so not warned of
+        found = model.classify(batch["a_masked_block"], classes=given)
+        assert not {"below_working_snr", "no_working_snr"} & set(found.warning_codes)
+    model.classify_many({"faint": batch["a_masked_block"]}, tmp_path / "results.parquet")
+    (row,) = pq.read_table(tmp_path / "results.parquet").to_pylist()
+    assert row["warnings"] == faint.warnings and "below_working_snr" in row["warning_codes"]
+    monkeypatch.undo()
+    bright = model.classify(batch["sn_ia"])  # IIP at S/N 6.4, above its 2
+    assert bright.top_class == "IIP" and not {"below_working_snr", "no_working_snr"} & set(bright.warning_codes)
+    rare = model.classify(batch["sn_ia"], classes=["SLSN", "TDE"])
+    assert f"{rare.top_class}: no S/N at which it was shown to be classified reliably in simulations" in rare.warnings
+    assert "no_working_snr" in rare.warning_codes and "below_working_snr" not in rare.warning_codes
+    drop = {"package.json": lambda info: {key: value for key, value in info.items() if key != "working_snr"}}
+    bare = strider.load_model(write_directory(tmp_path / "bare", _read_files(ARCHIVE), **drop))
+    assert bare.working_snr == {}
+    for found in (bare.classify(batch["a_masked_block"]), bare.classify(batch["sn_ia"], classes=["SLSN", "TDE"])):
+        assert not {"below_working_snr", "no_working_snr"} & set(found.warning_codes)
+
+
+def test_the_working_s_n_is_reached_at_equality_and_each_class_keeps_its_own_values(model, tmp_path):
+    from strider.package import _read_files
+    from strider.tests.synthetic_package import WORKING_SNR
+
+    example = strider.load_example()
+    plain = model.classify(example)  # IIP at S/N 6.4
+    snr = plain.snr_per_100A
+
+    def changed(folder, config=None, **working):
+        changes = {"package.json": lambda info: info | {"working_snr": WORKING_SNR | working}}
+        if config is not None:
+            changes["model_config.json"] = config
+        return strider.load_model(write_directory(tmp_path / folder, _read_files(ARCHIVE), **changes))
+
+    assert (
+        plain.top_class == "IIP"
+        and "below_working_snr" not in changed("equal", IIP=snr).classify(example).warning_codes
+    )
+    assert "below_working_snr" in changed("above", IIP=float(np.nextafter(snr, np.inf))).classify(example).warning_codes
+    no_edge = lambda config: config | {"fit": config["fit"] | {"no_edge": ["IIL"]}}  # noqa: E731
+    named = changed("named", no_edge, IIL=50.0, IIb=0.0, IIn=None)  # the three whose names were once rotated
+    assert named.joint_fit.no_edge == (CLASSES.index("IIL"),) and (
+        named.working_snr["IIL"],
+        named.working_snr["IIn"],
+    ) == (50.0, None)
+    expected = {
+        "IIL": ["IIL classified reliably only from S/N 50 per 100 Å in simulations"],
+        "IIb": [],
+        "IIn": ["IIn: no S/N at which it was shown to be classified reliably in simulations"],
+    }
+    for name, warned in expected.items():
+        found = named.classify(example, classes=[name, "TDE"], class_prior={name: 1000.0, "TDE": 1.0})
+        assert found.top_class == name and [w for w in found.warnings if "S/N" in w] == warned, name
+
+
+def test_the_classes_the_package_lists_without_an_edge_change_only_their_own_light_curve_score(tmp_path):
+    from strider.tests import synthetic_package
+
+    iip = CLASSES.index("IIP")
+    library = synthetic_package.fit_templates()
+    keep = (library["cls"] != iip) | (library["bin"] <= 4)  # IIP's templates up to +20 days only
+    library = {
+        key: value[keep] if key in ("cls", "template", "bin", "rest") else value for key, value in library.items()
+    }
+    files = package_files() | {"fit_templates.npz": synthetic_package._npz_bytes(library)}
+    listed = {"model_config.json": lambda config: config | {"fit": config["fit"] | {"no_edge": ["IIP"]}}}
+    plain = strider.load_model(write_directory(tmp_path / "plain", files))
+    edged = strider.load_model(write_directory(tmp_path / "listed", files, **listed))
+    assert plain.joint_fit.no_edge == () and edged.joint_fit.no_edge == (iip,)
+    found = rows(*lists(strider.load_example()))
+    before, after = (model._evaluate(found)["fit"].log_ratio for model in (plain, edged))
+    others = np.arange(len(CLASSES)) != iip
+    np.testing.assert_array_equal(after[0], before[0])
+    np.testing.assert_array_equal(after[1, others], before[1, others])
+    assert not np.array_equal(after[1, iip], before[1, iip])
+    result = edged.classify(strider.load_example(), classes=["IIP"])  # its derived outputs read the same templates
+    assert result.derived_class == "IIP" and result.peak_mjd is not None and result.match_quality in ("good", "poor")
 
 
 def test_a_main_redshift_below_the_top_class_s_training_range_is_warned_of(model):
@@ -512,7 +668,7 @@ def test_priors_given_by_the_user(model):
         [kept.class_probabilities[name] for name in ("Ia", "Iax", "91bg")], shares / shares.sum(), rtol=1e-12
     )
     assert sum(value for name, value in kept.class_probabilities.items() if name not in ("Ia", "Iax", "91bg")) == 0
-    assert kept.best_match[0] in ("Ia", "Iax", "91bg") and kept.next_best_class in ("Ia", "Iax", "91bg")
+    assert kept.closest_match[0] in ("Ia", "Iax", "91bg") and kept.runner_up_class in ("Ia", "Iax", "91bg")
 
     weights = dict.fromkeys(model.classes, 1.0)
     equal = model.classify(transient, class_prior=weights)
@@ -522,7 +678,7 @@ def test_priors_given_by_the_user(model):
     ranged = model.classify(transient, redshift_range=(0.5, 1.5))
     edges = np.concatenate([[0.0], 0.5 * (model.redshift_grid[1:] + model.redshift_grid[:-1]), [3.0]])
     assert ranged.redshift_posterior[(edges[1:] <= 0.5) | (edges[:-1] >= 1.5)].sum() == 0.0
-    assert 0.5 <= ranged.redshift <= 1.5 and 0.5 <= ranged.best_match[1] <= 1.5
+    assert 0.5 <= ranged.redshift <= 1.5 and 0.5 <= ranged.closest_match[1] <= 1.5
     density = np.exp(-0.5 * ((model.redshift_grid - 1.0) / 0.2) ** 2)
     expected = base.redshift_posterior * density
     np.testing.assert_allclose(
@@ -594,7 +750,7 @@ def test_a_redshift_range_keeps_every_redshift_summary_inside_it(model, bounds):
     low, high = bounds
     ia = result.redshift_given("Ia")
     values = [z for found in (result, ia) for z in (found.redshift, *_ends(found))]
-    values += [*(z for z, _ in result.redshift_peaks), result.best_match[1]]
+    values += [*(z for z, _ in result.redshift_peaks), result.closest_match[1]]
     assert all(low - 1e-12 <= v <= high + 1e-12 for v in values if np.isfinite(v)), (bounds, values)
     assert result.redshift_range == bounds
 
@@ -737,7 +893,6 @@ def test_the_derived_outputs_are_read_at_the_top_class_s_own_redshift(model, mon
     with pytest.warns(UserWarning):
         alone = model.classify(transient)
     assert alone.derived_class is None and alone.peak_mjd is None and alone.phase is None
-    assert alone.sn_ia_status == alone.ebv_status == "not measured: joint fit failed"
     assert alone.match_quality == "not assessed: joint fit failed"
 
 
@@ -761,23 +916,23 @@ def test_a_derived_output_that_fails_is_not_measured_and_the_class_and_redshift_
     plain = model.classify(transient)
 
     def broken(*args):
-        raise ValueError("no dust today (faked)")
+        raise ValueError("not today (faked)")
 
-    monkeypatch.setattr(model.derived, "host_dust", broken)
-    monkeypatch.setattr(model.derived, "sn_ia_readout", broken)
-    with pytest.warns(UserWarning, match=r"the host dust could not be measured \(ValueError: no dust today"):
+    monkeypatch.setattr(model.derived, "match_quality", broken)
+    monkeypatch.setattr(model.derived, "noise_scale", broken)
+    with pytest.warns(UserWarning, match=r"the error scale could not be measured \(ValueError: not today"):
         found = model.classify(transient)
     assert found.class_probabilities == plain.class_probabilities and found.redshift == plain.redshift
     assert found.peak_mjd == plain.peak_mjd and found.closest_templates == plain.closest_templates
-    assert found.ebv_status == found.sn_ia_status == "not measured: error" and found.ebv is None
+    assert found.match_quality == "not assessed: error" and found.error_scale is None
     assert found.derived_failures == {
-        "SN Ia stretch and colour": "ValueError: no dust today (faked)",
-        "host dust": "ValueError: no dust today (faked)",
+        "match quality": "ValueError: not today (faked)",
+        "error scale": "ValueError: not today (faked)",
     }
     assert (
         found.flags["derived_failed"] and "derived_failed" in found.warning_codes and not plain.flags["derived_failed"]
     )
-    assert "not measured after an error: SN Ia stretch and colour, host dust" in " ".join(found.report().split())
+    assert "not measured after an error: match quality, error scale" in " ".join(found.report().split())
     json.dumps(found.to_dict(), allow_nan=False)
     monkeypatch.undo()
 
@@ -803,10 +958,10 @@ def test_where_few_classes_are_trained_the_confidence_is_not_assessed(model, mon
     result = model.classify(transient)
     assert plain.class_confidence != "not assessed" and plain.group_confidence != "not assessed"
     assert result.class_confidence == result.group_confidence == "not assessed"
-    assert result.confidence_gap == plain.confidence_gap and result.next_best_class == plain.next_best_class
+    assert result.confidence_gap == plain.confidence_gap and result.runner_up_class == plain.runner_up_class
     line = "  Confidence     Not assessed    few classes trained at this redshift"
-    assert result.summary().splitlines()[4] == line and result.report().splitlines()[4] == line
-    note = "  Notes          only SN Ia, Iax, KN trained here; P(Ia) is against these alone"
+    assert result.summary().splitlines()[5] == line and result.report().splitlines()[5] == line
+    note = "  Notes          only SN Ia, Iax, KN trained here; P(Ia) compares these only"
     assert note in result.summary().splitlines() and "few_classes_trained" in result.warning_codes
     found = json.loads(json.dumps(result.to_dict(), allow_nan=False))
     assert found["class_confidence"] == found["group_confidence"] == "not assessed"
@@ -839,7 +994,7 @@ def test_spectra_holding_too_few_rows_have_low_coverage_even_when_the_fit_fails(
     monkeypatch.setattr(model.joint_fit, "fit", fails)
     with pytest.warns(UserWarning, match="joint spectral fit could not be used"):
         failed = model.classify(blanked)
-    assert failed.flags["fit_failed"] and failed.flags["low_coverage"] and failed.noise_scale is None
+    assert failed.flags["fit_failed"] and failed.flags["low_coverage"] and failed.error_scale is None
 
 
 def test_a_peak_date_far_from_every_spectrum_is_refused_and_the_first_spectra_take_one():
@@ -847,14 +1002,20 @@ def test_a_peak_date_far_from_every_spectrum_is_refused_and_the_first_spectra_ta
     transient = strider.load_example()
     jd = transient.spectra[0].mjd + 2400000.5
     with pytest.raises(ValueError, match="looks like a JD, not an MJD; give MJD = JD − 2400000.5, here 61929.4881"):
-        model.classify(transient, peak_mjd=jd)
+        model.classify(transient, peak_mjd=jd, peak_mjd_error=3.0)
     with pytest.raises(ValueError, match="more than 365 days from every spectrum"):
-        model.classify(transient, peak_mjd=transient.spectra[0].mjd - 1000.0)
+        model.classify(transient, peak_mjd=transient.spectra[0].mjd - 1000.0, peak_mjd_error=3.0)
+    needed = "peak_mjd needs its peak_mjd_error. Give the peak date's error"
+    for call in (model.classify, model.classify_first):
+        with pytest.raises(ValueError, match=needed):
+            call(transient, peak_mjd=transient.spectra[0].mjd)
+    with pytest.raises(ValueError, match=needed):
+        model.classify_many({"one": transient}, peak_mjd=transient.spectra[0].mjd)
     with pytest.raises(ValueError, match="the redshift range from 9 up is outside the model's redshifts, 0 to 3"):
         model.classify(transient, redshift_range=(9.0, np.inf))
     for bad in ("61950", True):
         with pytest.raises(ValueError, match="peak-date prior"):
-            model.classify(transient, peak_mjd=bad)
+            model.classify(transient, peak_mjd=bad, peak_mjd_error=3.0)
     peak = model.classify(transient).peak_mjd
     first = model.classify_first(transient, steps=[2], peak_mjd=peak + 15, peak_mjd_error=1.0, peak_mjd_wrong=0.0)
     assert first[2].peak_mjd != model.classify_first(transient, steps=[2])[2].peak_mjd
@@ -892,7 +1053,13 @@ def test_what_was_given_besides_the_spectra_is_kept_and_said(model):
     transient = strider.load_example()
     peak = model.classify(transient).peak_mjd
     result = model.classify(
-        transient, classes=["Ia", "IIP"], host_redshift=0.5, host_redshift_error=0.05, peak_mjd=peak, max_spectra=5
+        transient,
+        classes=["Ia", "IIP"],
+        host_redshift=0.5,
+        host_redshift_error=0.05,
+        peak_mjd=peak,
+        peak_mjd_error=3.0,
+        max_spectra=5,
     )
     assert result.given == {
         "classes": ["Ia", "IIP"],

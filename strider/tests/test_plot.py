@@ -4,6 +4,7 @@ package."""
 import hashlib
 import logging
 import json
+import textwrap
 from dataclasses import replace
 
 import numpy as np
@@ -65,44 +66,165 @@ def texts(figure):
 def test_the_header_gives_the_result(result, tmp_path):
     figure = result.plot(tmp_path / "result.png", name="sn_ia")
     found = texts(figure)
-    assert found[:2] == [result.model, "sn_ia"]
-    labels = [plot._small_caps(label) for label in ("Class", "Redshift", "Peak date", "Class confidence", "Data")]
-    assert found[2:17:3] == labels
-    top, p = result._ranked()[0]
-    assert found[3:17:3] == [
-        f"{plot._name(top)} {round(100 * p)}%",
+    assert found[:2] == ["test", "sn_ia"] and result.model == "strider-synthetic-test-2.0"  # the name it loads by
+    labels = ("Class", "Group", "Redshift", "Peak date", "Confidence", "Data")
+    assert found[2:20:3] == [plot._small_caps(label) for label in labels]
+    assert found[3:20:3] == [
+        f"IIP {round(100 * result.top_probability)}%",
+        f"SN II {round(100 * result.group_probability)}%",
         result._redshift()[0],
         result._peak()[0],
         result.class_confidence.capitalize(),
         "11 spectra",
     ]
-    assert found[7] == result._redshift()[1]
-    assert found[10] == result._peak()[1] and found[10].endswith(" days)")
-    assert found[13].startswith("Next best: ")
-    assert found[16] == f"over {result.days_observed:.0f} days\nS/N {result.snr_per_100A:.1f} per 100 Å"
+    assert found[4] == "Next: SN Ia 10%" and found[7] == "Next: SN Ia 10%"  # the next class, and the next group
+    assert found[10] == result._redshift()[1] and found[13] == result._peak()[1] and found[13].endswith(" days)")
+    assert found[16] == "Runner-up: SN Ia"  # the closest match is the top class, IIP
+    assert found[19] == f"over {result.days_observed:.0f} days\nS/N {result.snr_per_100A:.1f}"
     notes = result._notes()
-    assert found[17:] == (["Notes: " + "; ".join(notes)] if notes else [])
+    assert found[20:-1] == (["Notes: " + "; ".join(notes)] if notes else [])
+    assert found[-1] == "\n".join(textwrap.wrap(plot._key(result), 125))  # the key under the panels
+    assert plot._key(result) == (
+        "Probabilities allow for how common each class is. Confidence: how clearly the spectra separate the closest "
+        "match from the runner-up, before allowing for how common each class is."
+    )
     assert "68%" not in " ".join(found)
     assert (tmp_path / "result.png").stat().st_size > 10_000
 
 
+def test_each_tile_holds_two_lines_and_the_group_tile_gives_the_next_group(model, result):
+    def details(found):
+        tiles = plot._tiles(found)
+        assert all(len(plot._wrapped(detail, label)) <= plot.DETAIL_LINES for label, *_, detail in tiles)
+        return {label: detail for label, *_, detail in tiles}
+
+    faint = model.classify(strider.load_example(batch=True)["a_masked_block"])  # SN Ia 37%, closest match IIP
+    assert (faint.top_class, faint.closest_match[0], faint.runner_up_class) == ("Ia", "IIP", "Ia")
+    assert (faint.group, faint.closest_match_group) == ("SN Ia", "SN II")
+    found = details(faint)
+    assert (found["Class"], found["Confidence"]) == ("Next: IIP 24%", "Closest match: IIP")  # SN Ia is the top
+    assert found["Group"] == f"Next: SN II {round(100 * faint.group_probabilities['SN II'])}%"
+    assert found["Data"] == "over 3 days\nS/N: none"  # its spectra cover too little of 1.0-1.6 µm
+    warned = replace(faint, warnings=["SN Ia classified reliably only from S/N 1 per 100 Å in simulations"])
+    assert plot._warning_lines(warned)[0].startswith("Warnings: SN Ia classified reliably only from S/N 1 per 100 Å")
+    apart = replace(result, closest_match=("IIL", 0.7), runner_up_class="IIn")  # neither the top class, IIP
+    assert details(apart)["Confidence"] == "Closest match: IIL\nRunner-up: IIn"
+    for probabilities, group, following in (
+        ({"Iax": 0.6, "91bg": 0.3, "Ia": 0.1}, "Pec. Ia 90%", "Next: SN Ia 10%"),
+        ({"Ib": 0.98, "Ic": 0.02}, "Stripped >99%", "Others <1%"),
+        ({"Ia": 0.6, "Ib": 0.4}, "SN Ia 60%", "Next: Stripped 40%"),  # a long name shortened, as the value's
+    ):
+        changed = replace(result, class_probabilities=probabilities)
+        assert plot._tiles(changed)[1][1] == group and details(changed)["Group"] == following
+    alone = replace(result, runner_up_class=None, group_confidence="not assessed", class_confidence="not assessed")
+    assert details(alone)["Confidence"] == "Only class allowed" and details(alone)["Group"] == "Next: SN Ia 10%"
+    assert details(replace(result, class_probabilities={"Ia": 0.995, "IIP": 0.005}))["Class"] == "Others <1%"
+    figure = faint.plot()
+    assert "Closest match: IIP" in texts(figure) and overlaps(figure) == []
+
+
 def test_the_data_tile_says_how_many_were_observed_when_not_all_were_used(result):
     chosen = replace(result, selection={"start": None, "end": None, "spectra_given": 16})
-    assert plot._tiles(chosen)[-1][1:] == ("11 of 16", plot.INK, "observed spectra\n" + plot._tiles(result)[-1][3])
+    assert plot._tiles(chosen)[-1][1:] == ("11 of 16", plot.INK, plot._tiles(result)[-1][3])
 
 
 def test_the_confidence_tile_says_why_it_is_not_assessed(result):
     few = replace(result, class_confidence="not assessed", flags=result.flags | {"few_classes_trained": True})
-    assert plot._tiles(few)[3][1::2] == ("Not assessed", "Few classes trained at this redshift")
-    assert plot._wrapped(plot._tiles(few)[3][3]) == ["Few classes trained", "at this redshift"]
+    assert plot._tiles(few)[4][1::2] == ("Not assessed", "Few classes trained at this redshift")
+    assert plot._wrapped(plot._tiles(few)[4][3], "Confidence") == ["Few classes trained", "at this redshift"]
 
 
-def test_the_figure_has_three_panels_and_a_fourth_with_the_first_spectra(result, steps):
+def test_the_key_says_what_the_probabilities_allow_for(model):
+    prior = dict.fromkeys(model.classes, 1.0)
+    given = model.classify(strider.load_example(), class_prior=prior)
+    assert plot._key(given) == (
+        "Probabilities allow for the class probabilities given. Confidence: how clearly the spectra separate the "
+        "closest match from the runner-up, before allowing for how common each class is."
+    )
+    assert plot._key(model.classify(strider.load_example())).startswith("Probabilities allow for how common each class")
+
+
+def test_the_figure_has_five_panels_and_a_sixth_with_the_first_spectra(result, steps):
     titles = [ax.get_title(loc="left") for ax in result.plot().axes if ax.get_title(loc="left")]
-    tags = ["(a) Spectra and\nbest-fitting template", "(b) Light curve", "(c) Probability of each\nclass and redshift"]
-    assert titles == [plot._small_caps(tag) for tag in tags]
+    tags = ["Spectra and best fit", "Match and runner-up", "Light curve", "Class and redshift", "Class probabilities"]
+    tagged = [f"({letter}) {tag}" for letter, tag in zip("abcde", tags)]
+    assert titles == [plot._small_caps(tag) for tag in [*tagged, "Redshift probability"]]
     titles = [ax.get_title(loc="left") for ax in plot.figure(result, steps=steps).axes if ax.get_title(loc="left")]
-    assert titles[-1] == plot._small_caps("(d) Accumulation of spectra")
+    assert titles[-1] == plot._small_caps("(f) Spectrum by spectrum")
+
+
+def test_with_four_spectra_or_more_the_spectra_run_down_two_rows_and_one_spectrum_has_no_build_up(model, result, steps):
+    assert panel(plot.figure(result, steps=steps), "(a)").get_subplotspec().rowspan == range(0, 2)
+    three = model.classify(by_date(strider.load_example(), 3))
+    built = plot.figure(three, "three", model.classify_first(by_date(strider.load_example(), 3)))
+    assert panel(built, "(a)").get_subplotspec().rowspan == range(0, 1) and panel(built, "(f)") is not None
+    one = model.classify(by_date(strider.load_example(), 1))
+    drawn = plot.figure(one, "one", {1: one})
+    assert not any(ax.get_title(loc="left").startswith(plot._small_caps("(f)")) for ax in drawn.axes)
+    assert drawn.get_figheight() < built.get_figheight()
+
+
+def test_the_match_and_runner_up_are_drawn_on_the_spectrum_where_they_differ_most(result):
+    ax = panel(result.plot(), "(b)")
+    legend = ax.get_legend()
+    assert legend.get_title().get_text().startswith("Spectrum ") and legend.get_title().get_text().endswith(" of 11")
+    labels = [text.get_text() for text in legend.get_texts()]
+    assert [label.split(",")[0] for label in labels] == ["IIP", "SN Ia"]
+    model_lines = [line for line in ax.get_lines() if line.get_color() in (plot._colour("IIP"), plot._colour("Ia"))]
+    assert len(model_lines) == 2
+    one = replace(result, runner_up_class=None)  # only one class allowed: the match alone
+    one._source = result._source
+    assert [text.get_text().split(",")[0] for text in panel(one.plot(), "(b)").get_legend().get_texts()] == ["IIP"]
+
+
+def test_the_match_and_runner_up_compare_shapes_and_a_class_without_a_prediction_is_named(model, result, monkeypatch):
+    def drawn(found):
+        ax = panel(found.plot(), "(b)")
+        lines = {line.get_color(): line.get_ydata() for line in ax.get_lines()[1:]}  # after the data's
+        return ax.get_legend(), lines
+
+    legend, lines = drawn(result)
+    title = legend.get_title().get_text()
+    hypothesis = plot._hypothesis
+
+    def faint(found, label=None, cell=None):  # the match's model 1e-20 as bright, as a light curve far from its peak
+        h = hypothesis(found, label, cell)
+        return h if h is None or label != "IIP" else h | {"model": h["model"] * 1e-20}
+
+    monkeypatch.setattr(plot, "_hypothesis", faint)
+    scaled_legend, scaled = drawn(result)  # each model scaled to the spectrum: the same panel
+    assert scaled_legend.get_title().get_text() == title and scaled.keys() == lines.keys()
+    assert all(np.allclose(scaled[colour], lines[colour], equal_nan=True) for colour in lines)
+
+    def unpredicted(found, label=None, cell=None):  # the runner-up's best date outside its light curve
+        h = hypothesis(found, label, cell)
+        return h if h is None or label != "Ia" else h | {"model": np.full_like(h["model"], np.nan)}
+
+    monkeypatch.setattr(plot, "_hypothesis", unpredicted)
+    legend, lines = drawn(result)
+    assert [text.get_text() for text in legend.get_texts()][1] == "SN Ia: no prediction at its best date"
+    assert list(lines) == [plot._colour("IIP")]  # the match alone, on the spectrum it predicts brightest
+    monkeypatch.undo()
+    legend, lines = drawn(model.classify(strider.load_example(), classes=["IIP", "TDE"]))
+    assert [text.get_text() for text in legend.get_texts()][1] == "TDE: no template" and len(lines) == 1
+
+
+def test_a_negligible_model_is_drawn_on_the_data_s_scale(result):
+    data = np.array([0.5, 2.0, -1.0])
+    assert plot._scale(np.array([1.0, 4.0, np.nan]), data) == 4.0
+    assert plot._scale(np.array([1e-20, 9.5e-20, 0.0]), data) == 2.0  # negligible: the data's
+    assert plot._scale(np.full(3, np.nan), data) == 2.0 and plot._scale(np.zeros(3), np.zeros(3)) == 1.0
+    h = plot._hypothesis(result)
+    _, ax = plt.subplots()
+    plot._spectra(ax, result, h | {"model": h["model"] * 1e-20})
+    spectra = [line.get_ydata() for line in ax.get_lines() if same_color(line.get_color(), plot._tone(0.5))]
+    tops = [values.max() - 1.25 * (len(spectra) - 1 - row) for row, values in enumerate(spectra)]
+    assert len(spectra) == plot.SHOWN and max(tops) <= 1.0 + 1e-9  # at most the data's own peak, never clipped
+
+
+def test_a_model_with_one_class_has_no_next_class(result):
+    alone = replace(result, class_probabilities={"Ia": 1.0}, closest_match=("Ia", 0.5), runner_up_class=None)
+    assert plot._tiles(alone)[0][1:] == ("SN Ia >99%", plot.TIER["green"], "Others <1%")
 
 
 def overlaps(figure, gap=plot.GAP):
@@ -224,23 +346,26 @@ def test_without_the_joint_fit_the_spectra_and_a_note_are_drawn(model, monkeypat
     with pytest.warns(UserWarning, match="the joint spectral fit could not be used"):
         result = model.classify(strider.load_example())
     figure = result.plot()
-    assert "No light curve:\nthe joint fit failed" in [text.get_text() for text in panel(figure, "(b)").texts]
-    assert texts(figure)[9] == "Not measured"
+    assert "No light curve:\nthe joint fit failed" in [text.get_text() for text in panel(figure, "(c)").texts]
+    assert "No fit to compare:\nthe joint fit failed" in [text.get_text() for text in panel(figure, "(b)").texts]
+    assert texts(figure)[12] == "Not measured"  # the peak date
     assert overlaps(figure) == []
 
 
 def test_the_spectra_are_drawn_against_the_template_at_their_phases(result):
-    ax = panel(result.plot(), "(a)")
-    shown = min(len(result.spectra_used), plot.SHOWN)
+    ax = panel(result.plot(), "(a)")  # a tall panel, with room for all 11
     templates = [line for line in ax.get_lines() if same_color(line.get_color(), plot._colour(result.top_class))]
-    assert len(templates) == shown
+    assert len(templates) == 11
     labels = [text.get_text() for text in ax.texts]
-    hypothesis = plot._hypothesis(result)
-    assert labels[-1] == "\n".join(
-        [f"{plot._name(result.top_class)} at z = {hypothesis['z']:.2f}", f"{shown} of 11 spectra shown"]
-    )
-    phases = {f"{phase:+.0f} d".replace("-", "−") for phase in result.phase}
-    assert set(labels[:-1]) <= phases and len(labels) == shown + 1
+    assert labels[-1] == f"{plot._name(result.top_class)} at z = {plot._hypothesis(result)['z']:.2f}"
+    assert labels[:-1] == [f"{round(phase):+d} d".replace("-", "−") for phase in result.phase]
+    _, ax = plt.subplots()  # a panel of one row shows the eight the template predicts brightest
+    plot._spectra(ax, result, plot._hypothesis(result))
+    labels = [text.get_text() for text in ax.texts]
+    assert labels[-1].endswith(f"{plot.SHOWN} of 11 spectra shown") and len(labels) == plot.SHOWN + 1
+    _, ax = plt.subplots()
+    plot._spectra(ax, replace(result, phase=[-0.3] * 11), plot._hypothesis(result))
+    assert {text.get_text() for text in ax.texts[:-1]} == {"+0 d"}  # rounded first, never −0
 
 
 def test_a_broad_posterior_s_template_is_drawn_where_the_derived_outputs_are_read(model):
@@ -250,17 +375,26 @@ def test_a_broad_posterior_s_template_is_drawn_where_the_derived_outputs_are_rea
     assert plot._hypothesis(masked)["z"] == masked.derived_redshift
 
 
-def test_a_spectrum_far_from_the_light_curve_is_ringed(model, result):
-    assert panel(result.plot(), "(b)").get_legend() is None
+def test_the_light_curve_is_named_clear_of_the_peak_date_s_range_and_no_spectrum_is_ringed(model, result):
+    def label(found):
+        ax = panel(found.plot(), "(c)")
+        rings = [line for line in ax.get_lines() if line.get_markerfacecolor() == "none"]
+        assert ax.get_legend() is None and rings == []
+        (text,) = ax.texts
+        return text.get_text(), text.xy, text.get_va()
+
+    assert label(result) == ("IIP light curve", (1, 1), "top")  # the range ends left of the middle: the corner
+    wide = replace(result, peak_mjd_err_high=200.0)  # it reaches the right half: above the panel, at the left
+    wide._source = result._source
+    assert label(wide) == ("IIP light curve", (0, 1), "bottom") and overlaps(wide.plot()) == []
     example = strider.load_example()
     bright = sorted(example.spectra, key=lambda spectrum: spectrum.mjd)
     bright[-2] = replace(bright[-2], flux=6 * bright[-2].flux, error=6 * bright[-2].error)
-    ax = panel(model.classify(replace(example, spectra=bright)).plot(), "(b)")
-    assert [text.get_text() for text in ax.get_legend().get_texts()] == ["1 spectrum far from the light curve"]
+    label(model.classify(replace(example, spectra=bright)))  # one far from the curve: drawn as it is, unmarked
 
 
 def test_the_main_redshift_is_ringed_on_the_map(result):
-    ax = panel(result.plot(), "(c)")
+    ax = panel(result.plot(), "(d)")
     (ring,) = ax.get_lines()
     cell = int(np.abs(result.redshift_grid - result.redshift).argmin())
     assert ring.get_xdata()[0] == result.redshift
@@ -277,7 +411,7 @@ def test_the_rows_of_the_first_spectra_follow_their_results(result, steps):
     np.testing.assert_allclose(rows[1].get_lines()[0].get_xdata(), [r.spectrum_mjd[-1] - first for r in steps.values()])
     assert all(len(ax.get_lines()) == 1 for ax in rows[1:2])  # no true value given, none drawn
     keys = [text.get_text() for text in rows[1].get_legend().get_texts()]
-    assert keys == ["Best estimate", "Uncertainty"]
+    assert keys == ["Estimate,\n68% range"]
     stacked = [patch for patch in rows[0].collections]
     assert len(stacked) == 4
     top = stacked[-1].get_paths()[0].vertices[:, 1]
@@ -293,7 +427,7 @@ def test_the_true_values_are_dashed_lines_only_when_given(result, steps):
     }
     assert true == {"Redshift": [TRUE_REDSHIFT], "Day of peak": [TRUE_PEAK - result.spectrum_mjd[0]]}
     keys = [text.get_text() for text in rows["Redshift"].get_legend().get_texts()]
-    assert keys == ["Best estimate", "Uncertainty", "True value"]
+    assert keys == ["Estimate,\n68% range", "True value"]
 
 
 def test_the_ninety_percent_mark_says_at_or_by(result, steps):
@@ -373,7 +507,7 @@ def test_the_accumulation_figure_classifies_every_number_of_spectra(model, tmp_p
 
 def test_the_accumulation_figure_is_saved(model, tmp_path):
     figure = model.plot_accumulation(strider.load_example(), steps=[1, 4, 11], path=tmp_path / "arrival.png")
-    assert panel(figure, "(d)") is not None
+    assert panel(figure, "(f)") is not None
     assert (tmp_path / "arrival.png").stat().st_size > 10_000
 
 

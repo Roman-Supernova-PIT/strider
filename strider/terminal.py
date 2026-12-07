@@ -12,13 +12,15 @@ import warnings
 
 from .io import INDENT, LABEL, WIDTH, _render
 from .model import _duration
+from .registry import name_of
 
 STAR, DOUBLE, SINGLE, TICK, CROSS, ARROW = "✦", "═", "─", "✓", "✗", "→"
-BOLD, DIM = "1", "2"
-# 256-colour codes that read on light and dark backgrounds: the rules and the star, the levels and the notes
+BOLD = "1"
+# 256-colour codes that read on light and dark backgrounds: the rules, the star and the top class's bar, the levels
+# and the notes
 RULE, HIGH, MEDIUM, LOW, NOTE = "38;5;137", "38;5;71", "38;5;178", "38;5;166", "38;5;172"
 LEVEL = {"high": HIGH, "medium": MEDIUM, "low": LOW}
-GAP = "   "  # between items on a plain line
+SEPARATOR = ", "  # between items on a line
 DEVICES = {"cpu": "CPU", "cuda": "NVIDIA GPU", "mps": "Mac GPU"}
 
 
@@ -38,33 +40,28 @@ class Style:
         )
 
     def __call__(self, text, *codes):
-        return f"\033[{';'.join(codes)}m{text}\033[0m" if self.fancy and codes else text
+        return f"\033[{';'.join(codes)}m{text}\033[0m" if self.fancy and codes and text else text
 
     def glyph(self, symbol, plain=""):
         """``symbol`` in a fancy stream, else its plain form."""
         return symbol if self.fancy else plain
 
-    @property
-    def separator(self):
-        return " · " if self.fancy else GAP
-
 
 def banner(style, model, device="cpu"):
-    """The line above a run: STRIDER's version, the model and where it runs."""
+    """The line above a run: STRIDER's version, the model by the name it loads by and where it runs."""
     from . import __version__
 
-    name, _, version = model.rpartition("-")
-    model = f"{name} {version}" if name and version[:1].isdigit() else model
-    parts = [f"STRIDER {__version__}", model, DEVICES[device]]
+    parts = [f"STRIDER {__version__}", name_of(model), DEVICES[device]]
     if not style.fancy:
-        return GAP.join(parts)
-    return style(STAR, RULE) + " " + style(parts[0], BOLD) + style(" · " + " · ".join(parts[1:]), DIM)
+        return SEPARATOR.join(parts)
+    return style(STAR, RULE) + " " + style(parts[0], BOLD) + SEPARATOR + SEPARATOR.join(parts[1:])
 
 
 def report(result, name, style, figure=None, full=False):
     """A result's summary, or with ``full`` its report, the file of its figure if given, and its build-up if it has
     one. Plain, it is the result's own text; fancy, it is framed by double rules under a star and the name, the class
-    confidence green, ochre or rust for high, medium or low, and the warnings and notes amber."""
+    confidence green, ochre or rust for high, medium or low, the warnings and notes amber and the top class's bars in
+    the rules' colour."""
     name = str(name)
     if not style.fancy:
         text = result.report(name) if full else "\n".join([result.summary(name), *result._build_up_lines()])
@@ -78,7 +75,7 @@ def report(result, name, style, figure=None, full=False):
     lines += result._build_up_lines(plain=False, paint=paint)
     lines.append(style(DOUBLE * WIDTH, RULE))
     if figure is not None:
-        lines.append(" " * INDENT + style(f"{'FIGURE':<{LABEL}}", DIM) + str(figure))
+        lines.append(" " * INDENT + f"{'FIGURE':<{LABEL}}" + str(figure))
     return "\n".join(lines)
 
 
@@ -95,38 +92,38 @@ def _painter(style):
                 + style(text, BOLD)
                 + (" " + style(SINGLE * fill, RULE) if fill > 0 else "")
             )
-        if part == "label":
-            return style(text, DIM)
+        if part == "title":
+            return style(text, BOLD)
         if part == "value":
             return (
                 style(text, LEVEL[tone], BOLD)
                 if tone in LEVEL
                 else style(text, NOTE)
                 if tone in ("note", "warning")
-                else style(text, DIM)
+                else text
                 if tone == "quiet"
                 else style(text, BOLD)
             )
-        if part == "context":
-            return style(text, NOTE) if tone == "warning" else style(text, DIM)
+        if part == "context" and tone == "warning":
+            return style(text, NOTE)
+        if part == "bar" and tone == "top":
+            return style(text, RULE)
         return text
 
     return paint
 
 
-def finished(style, done, failed, seconds, output=None, held=None, memory_mb=None, device=None):
+def finished(style, done, failed, seconds, output=None, held=None, memory_mb=None):
     """The line that ends a run: how many this session classified and failed, how long it took, where to, how
-    many the file ``held`` in all when that is more (a resumed run), the most memory a process used and the device."""
+    many the file ``held`` in all when that is more (a resumed run) and the most memory a process used."""
     noun = "" if output is not None else " transient" if done == 1 else " transients"
     counts = f"{done}{noun} classified" + (f", {failed} failed," if failed else "")
     line = (style(TICK, HIGH, BOLD) + " " if style.fancy else "") + f"{counts} in {_duration(seconds)}"
     if output is not None:
         arrow = style.glyph(ARROW, "->")
         line += f" {arrow} {output}" + (f" ({held} in the file)" if held is not None and held > done + failed else "")
-    facts = [] if memory_mb is None else [f"at most {memory(memory_mb)} of memory"]
-    facts += [] if device is None else [DEVICES[device]]
-    if facts:
-        line += style("".join(style.separator + fact for fact in facts), DIM)
+    if memory_mb is not None:
+        line += f"{SEPARATOR}at most {memory(memory_mb)} of memory"
     return line
 
 
@@ -188,7 +185,7 @@ class LiveLine(logging.Handler):
     def text(self):
         """How far the run has got: done (of how many, when known), failed, the time so far, the time each takes, and
         the time left, counting down from when the last transient finished."""
-        now, join = time.monotonic(), self.style.separator.join
+        now, join = time.monotonic(), SEPARATOR.join
         took = now - self.started
         total = self.total if self.total is not None and self.total >= self.done else None
         if not self.done:

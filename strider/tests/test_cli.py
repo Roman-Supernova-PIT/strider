@@ -26,8 +26,12 @@ def test_help(argv, capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "usage: strider" in out
+    if not argv:  # rerun works, but is not listed
+        assert "{classify,merge,info,models,check}" in out and "rerun" not in out
     if argv == ["classify"]:
-        assert "each on one CPU core; with GPUs, use one run per GPU instead" in " ".join(out.split())
+        assert "each on one CPU core (each worker needs about 7 GB of memory); with GPUs, use one run per GPU" in (
+            " ".join(out.split())
+        )
 
 
 def test_models(monkeypatch, tmp_path, capsys):
@@ -38,9 +42,13 @@ def test_models(monkeypatch, tmp_path, capsys):
 
     (tmp_path / "m-1.0.tar.gz").write_bytes(b"a package")
     sha256 = hashlib.sha256(b"a package").hexdigest()
-    monkeypatch.setitem(registry.MODELS, "m", {"url": "https://example.org/m-1.0.tar.gz", "sha256": sha256})
+    monkeypatch.setitem(registry.MODELS, "m", {"url": "https://example.org/m-1.0.tar.gz", "sha256": sha256, "size": 9})
+    monkeypatch.setitem(
+        registry.MODELS, "n", {"url": "https://example.org/n-1.0.tar.gz", "sha256": sha256, "size": 2.4e8}
+    )
     main(["models"])
-    assert "m  cached" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "m  cached" in out and "n  not downloaded (240 MB)" in out
     (tmp_path / "m-1.0.tar.gz").write_bytes(b"another release's package, under the same name")
     main(["models"])
     assert "m  not downloaded" in capsys.readouterr().out  # cached only when it is the release named
@@ -63,7 +71,7 @@ def test_check_prints_versions_and_timing_and_compares_the_stored_results(stand_
     monkeypatch.setattr(cli, "EXPECTED", changed)
     main(["check"])
     out = capsys.readouterr().out
-    assert "PyTorch" in out and "s per object" in out and "only the timing is checked" in out
+    assert "PyTorch" in out and "s per transient" in out and "only the timing is checked" in out
     assert f"{stand_in.name} ({stand_in.fingerprint[:12]}) on CPU: " in out
     stored = cli.example_results(stand_in.classify_many(cli.read_spectra(cli.EXAMPLE)))
     assert set(stored["sn_ia"]) >= {"snr_per_100A", "peak_mjd", "flags", "class_probabilities"}
@@ -80,6 +88,31 @@ def test_check_prints_versions_and_timing_and_compares_the_stored_results(stand_
     with pytest.raises(SystemExit) as excinfo:
         main(["check"])
     assert excinfo.value.code == 1 and "sn_ia: no stored peak_mjd" in capsys.readouterr().out
+
+
+def test_people_read_the_model_by_the_name_it_loads_by_and_results_keep_its_package(
+    stand_in, monkeypatch, tmp_path, capsys
+):
+    pytest.importorskip("torch")
+    from strider import __version__, terminal
+    from strider.runs import read_record
+
+    released = {"url": "https://example.org/strider-test-1.0.tar.gz", "sha256": "0" * 64, "size": 1}
+    monkeypatch.setitem(registry.MODELS, "strider-test", released)
+    assert stand_in.name == "strider-test-1.0" and registry.name_of(stand_in.name) == "strider-test"
+    main(["check"])
+    assert f"\nstrider-test ({stand_in.fingerprint[:12]}) on CPU: " in capsys.readouterr().out
+    monkeypatch.setattr(terminal, "interactive", lambda: True)
+    output = tmp_path / "out.parquet"
+    main(["classify", str(cli.EXAMPLE), "-o", str(output)])
+    assert capsys.readouterr().err.startswith(f"STRIDER {__version__}, strider-test, CPU\n")  # the banner
+    pq = pytest.importorskip("pyarrow.parquet")
+    assert set(pq.read_table(output).column("model").to_pylist()) == {"strider-test-1.0"}
+    assert read_record(output)["settings"]["model"] == "strider-test-1.0"
+    main(["info", str(output)])
+    assert capsys.readouterr().out.startswith(f"Complete run of strider-test ({stand_in.fingerprint[:12]}) by STRIDER ")
+    main(["info", str(output), "--json"])
+    assert json.loads(capsys.readouterr().out)["settings"]["model"] == "strider-test-1.0"  # the package, as stored
 
 
 def test_check_passes_on_the_bundled_test_model(capsys):
@@ -111,7 +144,7 @@ def test_classify_writes_one_row_per_object(tmp_path, capsys):
     main(["classify", str(cli.EXAMPLE), "-o", str(output), "--model", str(ARCHIVE)])
     assert "Classified 3 of 3 transients" in capsys.readouterr().out
     assert pq.read_table(output).num_rows == 3 and set(pq.read_table(output).column("schema_version").to_pylist()) == {
-        4
+        5
     }
     with pytest.raises(SystemExit, match="results.parquet exists already; write to another file"):
         main(["classify", str(cli.EXAMPLE), "-o", str(output), "--model", str(ARCHIVE)])
@@ -131,7 +164,7 @@ def test_classify_checks_its_input_and_output_first_and_fails_when_nothing_is_cl
         for row in pq.read_table(cli.EXAMPLE).to_pylist()
     ]
     pq.write_table(pa.Table.from_pylist(rows), tmp_path / "short.parquet")
-    with pytest.raises(SystemExit, match="no object could be classified"):
+    with pytest.raises(SystemExit, match="no transient could be classified"):
         main(
             ["classify", str(tmp_path / "short.parquet"), "-o", str(tmp_path / "out.parquet"), "--model", str(ARCHIVE)]
         )
@@ -148,6 +181,15 @@ def test_a_download_failure_gives_a_hint(monkeypatch, tmp_path):
     monkeypatch.setattr(registry, "fetch", offline)
     with pytest.raises(SystemExit, match="no route to host. Check the network connection"):
         main(["check", "--model", "m"])
+
+    def missing(name=None):
+        raise FileNotFoundError("the model file is not at https://example.org/m.tar.gz")
+
+    monkeypatch.setattr(registry, "fetch", missing)  # a missing file is not a network problem
+    with pytest.raises(SystemExit, match=r"^strider: the model file is not at https://example.org/m.tar.gz$"):
+        main(["check", "--model", "m"])
+    with pytest.raises(SystemExit, match=r"^strider: the model file is not at https://example.org/m.tar.gz$"):
+        main(["models", "--card", "m"])
 
 
 def test_models_prints_a_card(capsys):
@@ -299,8 +341,9 @@ def test_jobs_of_one_input_resume_and_merge_on_the_command_line(tmp_path, capsys
         main(["merge", jobs[0], "-o", str(tmp_path / "half.parquet")])
 
 
-def test_info_describes_the_install_and_the_run_behind_a_results_file(stand_in, tmp_path, capsys):
+def test_info_describes_the_install_and_the_run_behind_a_results_file(stand_in, tmp_path, capsys, monkeypatch):
     pytest.importorskip("torch")
+    monkeypatch.setitem(CASES["dusty"], "warning_codes", ["second_redshift"])
     main(["info"])
     shown = capsys.readouterr().out
     assert shown.startswith("STRIDER ") and "Packages: numpy " in shown and "Models in " in shown
@@ -312,18 +355,44 @@ def test_info_describes_the_install_and_the_run_behind_a_results_file(stand_in, 
     main(["info", str(output)])
     shown = capsys.readouterr().out.splitlines()
     assert shown[0].startswith(f"Complete run of {stand_in.name} ({stand_in.fingerprint[:12]}) by STRIDER ")
-    assert shown[1].startswith(f"Input: {cli.EXAMPLE.resolve()} (sha256 ") and "Transients: 3 (ok 3)" in shown
-    assert "Warnings: dusty 1" in shown  # the stand-in gives the cases in turn
+    path = str(cli.EXAMPLE.resolve())
+    assert any(path in line for line in shown) and all(len(line) <= 80 or path in line for line in shown)  # whole
+    first = shown.index("Transients: 3 (3 classified)")
+    assert shown[first : first + 4] == [  # the stand-in gives the cases in turn
+        "Transients: 3 (3 classified)",
+        "SN Ia with a probability of 90% or more: 1 of 3 classified (33%)",
+        "Most likely class: IIL 2, SN Ia 1",
+        "Warnings and notes: second redshift 1",
+    ]
     main(["info", str(output), "--json"])
     found = json.loads(capsys.readouterr().out)
-    assert found["summary"]["objects"] == 3 and found["settings"]["schema_version"] == 4
+    assert found["summary"]["objects"] == 3 and found["settings"]["schema_version"] == 5
+    assert found["summary"]["status"] == {"ok": 3} and found["summary"]["p_ia_at_least_0.9"] == 1
+    assert found["summary"]["top_class"] == {"IIL": 2, "Ia": 1}
+    assert found["summary"]["warning_codes"] == {"second_redshift": 1}
+
+
+def test_info_keeps_its_lines_within_80_columns_and_a_path_whole():
+    path = "/a/folder with spaces/" + "deep/" * 20 + "spectra.parquet"
+    assert cli.fitted(f"Input: {path} (sha256 0123456789ab)", path) == [
+        "Input:",
+        f"  {path}",
+        "  (sha256 0123456789ab)",
+    ]
+    head = "Complete run of strider-15class (81fda17b9bee) by STRIDER 0.5.0, started 2026-12-07T07:44:55+00:00"
+    assert cli.fitted(head + ", finished 2026-12-07T07:45:36+00:00") == [
+        "Complete run of strider-15class (81fda17b9bee) by STRIDER 0.5.0, started",
+        "  2026-12-07T07:44:55+00:00, finished 2026-12-07T07:45:36+00:00",
+    ]
 
 
 def test_info_gives_the_time_and_memory_a_run_took():
     done = {
         "objects": 40,
-        "status": {"ok": 39, "failed": 1},
-        "warning_codes": {},
+        "status": {"ok": 37, "failed": 1, "fit_only": 2},
+        "p_ia_at_least_0.9": 12,
+        "top_class": {"IIP": 20, "Ia": 15, "Ib": 4},
+        "warning_codes": {"below_working_snr": 3, "peak_unreliable": 5},
         "seconds_per_object": {"measured": 40, "total": 700.0, "median": 17.2, "p90": 19.6, "max": 25.0},
         "seconds_per_spectrum": {"median": 1.1},
         "cpu_seconds": 36.0,
@@ -331,24 +400,29 @@ def test_info_gives_the_time_and_memory_a_run_took():
         "largest_gpu_memory_mb": 2120.0,
     }
     assert cli.summary_lines(done) == [
-        "Transients: 40 (ok 39, failed 1)",
+        "Transients: 40 (37 classified, 2 classified by the joint fit only, 1 not classified)",
+        "SN Ia with a probability of 90% or more: 12 of 39 classified (31%)",
+        "Most likely class: IIP 20, SN Ia 15, Ib 4",
+        "Warnings and notes: peak date unreliable 5, S/N below where the class is classified reliably 3",
         "Time: 17 s per transient (median), 90% under 20 s, longest 25 s; 1.1 s per spectrum (median); 0.01 CPU hours "
         "in all",
         "Memory: at most 4.6 GB in one process (GPU: 2.1 GB)",
     ]
     earlier = {
-        key: value for key, value in done.items() if key not in ("seconds_per_spectrum", "largest_gpu_memory_mb")
+        key: value
+        for key, value in done.items()
+        if key not in ("seconds_per_spectrum", "largest_gpu_memory_mb", "p_ia_at_least_0.9", "top_class")
     }
     earlier |= {"cpu_seconds": 3.0e5, "largest_memory_mb": 640.0}
-    assert cli.summary_lines(earlier)[1:] == [  # a run recorded before the time per spectrum and the GPU's memory
+    assert cli.summary_lines(earlier)[2:] == [  # a run recorded before the tally, the time per spectrum and so on
         "Time: 17 s per transient (median), 90% under 20 s, longest 25 s; 83 CPU hours in all",
         "Memory: at most 640 MB in one process",
     ]
     unmeasured = done | {"seconds_per_object": {"measured": 0, "total": None, "median": None, "p90": None, "max": None}}
-    assert cli.summary_lines(unmeasured | {"largest_memory_mb": None}) == ["Transients: 40 (ok 39, failed 1)"]
+    assert len(cli.summary_lines(unmeasured | {"largest_memory_mb": None})) == 4  # the tally alone
 
 
-def test_in_a_terminal_a_run_ends_with_its_memory_and_device(tmp_path, monkeypatch, capsys):
+def test_in_a_terminal_a_run_ends_with_its_memory(tmp_path, monkeypatch, capsys):
     import re
 
     pytest.importorskip("torch")
@@ -357,11 +431,11 @@ def test_in_a_terminal_a_run_ends_with_its_memory_and_device(tmp_path, monkeypat
     monkeypatch.setattr(terminal, "interactive", lambda: True)
     main(["classify", str(cli.EXAMPLE), "--only", "sn_ia", "--model", str(ARCHIVE)])
     last = capsys.readouterr().out.splitlines()[0]
-    assert re.fullmatch(r"1 transient classified in \d+ s   at most [0-9.]+ [MG]B of memory   CPU", last), last
+    assert re.fullmatch(r"1 transient classified in \d+ s, at most [0-9.]+ [MG]B of memory", last), last
     main(["classify", str(cli.EXAMPLE), "-o", str(tmp_path / "out.parquet"), "--model", str(ARCHIVE)])
     last = capsys.readouterr().out.splitlines()[0]
     assert re.fullmatch(
-        rf"3 classified in \d+ s -> {re.escape(str(tmp_path))}/out.parquet   at most [0-9.]+ [MG]B of memory   CPU",
+        rf"3 classified in \d+ s -> {re.escape(str(tmp_path))}/out.parquet, at most [0-9.]+ [MG]B of memory",
         last,
     )
 
@@ -423,15 +497,22 @@ def test_the_example_in_each_pipeline_layout_gives_the_same_results(tmp_path, ca
             assert found[name][key]["top_class"] == row["top_class"], (name, key)
 
 
+def used(folder):
+    """The spectra a saved transient's result used, numbered from 1 in its input."""
+    from strider.saved import saved_folder
+
+    found = json.loads((saved_folder(folder, "sn_ia") / "result.json").read_text())
+    return [n + 1 for n in found["spectra_used"]]
+
+
 def test_spectra_chosen_by_date_keep_their_numbers_in_the_input_and_rerun_the_same(tmp_path, capsys):
     pytest.importorskip("torch")
     dates = sorted(spectrum.mjd for spectrum in cli.read_transient(cli.EXAMPLE.with_suffix(".csv")).spectra)
     kept = tmp_path / "saved"
     base = ["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "--only", "sn_ia", "--start", str(dates[3])]
     main([*base, "--report", "--save-transient", str(kept)])
-    lines = capsys.readouterr().out.splitlines()
-    first = lines.index("  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)") + 1
-    assert [line.split()[0] for line in lines[first : first + 8]] == [str(n) for n in range(4, 12)]
+    capsys.readouterr()
+    assert used(kept) == list(range(4, 12))
     main(["rerun", str(kept), "--model", str(ARCHIVE)])
     assert capsys.readouterr().out.splitlines() == ["sn_ia: the same"]
 
@@ -448,10 +529,9 @@ def test_the_best_spectra_by_s_n_are_chosen_after_the_dates_and_said(tmp_path, c
     base = ["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "--only", "sn_ia", "--start", str(dates[3])]
     main([*base, "--best", "2", "--report", "--save-transient", str(kept)])
     lines = capsys.readouterr().out.splitlines()
-    assert lines[5].startswith("  Data           2 of 11 observed spectra  over ")
-    assert lines[6].endswith("the 2 best spectra by S/N")
-    first = lines.index("  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)") + 1
-    assert [int(line.split()[0]) for line in lines[first : first + 2]] == numbers
+    assert lines[7].startswith("  Data           2 of 11 observed spectra  over ")
+    assert next(line for line in lines if line.startswith("  Given")).endswith("the 2 best spectra by S/N")
+    assert used(kept) == numbers
     main(["rerun", str(kept), "--model", str(ARCHIVE)])
     assert capsys.readouterr().out.splitlines() == ["sn_ia: the same"]
 
@@ -462,10 +542,10 @@ def test_spectra_left_out_by_number_keep_the_others_numbers_and_rerun_the_same(t
     base = ["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "--only", "sn_ia", "--drop-spectra", "1,4"]
     main([*base, "--best", "2", "--report", "--save-transient", str(kept)])
     lines = capsys.readouterr().out.splitlines()
-    assert lines[5].startswith("  Data           2 of 11 observed spectra  over ")
-    assert lines[6].endswith("without spectra 1, 4; the 2 best spectra by S/N")
-    first = lines.index("  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)") + 1
-    assert [line.split()[0] for line in lines[first : first + 2]] == ["2", "3"]  # the best two left, by S/N
+    assert lines[7].startswith("  Data           2 of 11 observed spectra  over ")
+    given = next(line for line in lines if line.startswith("  Given"))
+    assert given.endswith("without spectra 1, 4; the 2 best spectra by S/N")
+    assert used(kept) == [2, 3]  # the best two left, by S/N
     main(["rerun", str(kept), "--model", str(ARCHIVE)])
     assert capsys.readouterr().out.splitlines() == ["sn_ia: the same"]
 
@@ -529,6 +609,193 @@ def test_a_saved_transient_reruns_with_the_model_it_names(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == ["sn_ia: the same"]
 
 
+def test_a_transient_saved_by_0_4_0_reruns_the_same_and_says_what_was_not_compared(tmp_path, capsys):
+    pytest.importorskip("torch")
+    import strider
+    from strider.model import load_model
+    from strider.saved import CHANGED, RENAMED, rerun, saved_folder
+
+    kept = tmp_path / "saved"
+    main(
+        [
+            "classify",
+            str(cli.EXAMPLE),
+            "--model",
+            str(ARCHIVE),
+            "--only",
+            "a_masked_block",
+            "--save-transient",
+            str(kept),
+        ]
+    )
+    capsys.readouterr()
+    folder = saved_folder(kept, "a_masked_block")
+    record = json.loads((folder / "record.json").read_text())
+    record["settings"] |= {"strider_version": "0.4.0", "schema_version": 4}
+    (folder / "record.json").write_text(json.dumps(record))
+    saved = json.loads((folder / "result.json").read_text())
+    assert saved["group"] == "SN Ia" and saved["closest_match_group"] == "SN II"
+    assert "sn_ia_x1" not in saved and "dusty" not in saved["flags"]
+    # as 0.4.0 saved it: the fields under their names then, without the closest match's group, the class each
+    # score prefers and the group the fit was compared with, and with the stretch, colour and dust it gave
+    then = {name: value for name, value in saved.items() if name not in CHANGED[5]} | {"group": "hydrogen-rich SN II"}
+    then = {old: then.pop(new) for old, new in RENAMED.items()} | then
+    assert {"best_match", "next_best_class", "noise_scale"} <= set(then) and "closest_match" not in then
+    assert {"network_class", "shape_class", "light_curve_class", "match_quality_group"} <= set(CHANGED[5])
+    then |= {"sn_ia_x1": 0.4, "sn_ia_x1_err_high": 0.3, "sn_ia_x1_err_low": 0.3, "sn_ia_status": "measured"}
+    then |= {"sn_ia_c": -0.02, "sn_ia_c_err_high": 0.04, "sn_ia_c_err_low": 0.04, "ebv_status": "not measured: SN Ia"}
+    then |= {"ebv": None, "ebv_err_high": None, "ebv_err_low": None, "ebv_upper_limit": False, "p_dusty": None}
+    codes = saved["warning_codes"]
+    then |= {"flags": saved["flags"] | {"dusty": True}, "warning_codes": [*codes, "dusty"]}
+    (folder / "result.json").write_text(json.dumps(then))
+    differences, versions = rerun(folder, load_model(ARCHIVE))
+    assert differences == [] and versions == [
+        f"strider_version: 0.4.0 then, {strider.__version__} now",
+        "schema_version: 4 then, 5 now",
+        f"not compared, as the results schema has changed since: {', '.join(CHANGED[5])}",
+    ]
+    assert CHANGED[5][:4] == ("group", "group_probability", "group_probabilities", "closest_match_group")
+    record["settings"]["schema_version"] = 5
+    (folder / "record.json").write_text(json.dumps(record))
+    differences, _ = rerun(folder, load_model(ARCHIVE))  # with the schema of now, they are compared
+    assert not [line for line in differences if line.startswith(("best_match", "next_best", "noise_scale"))]
+    missing = {"sn_ia_x1: missing now", "flags.dusty: missing now"}
+    assert missing | {f"warning_codes: {len(codes) + 1} entries then, {len(codes)} now"} <= set(differences)
+    record["settings"]["schema_version"] = 4
+    (folder / "record.json").write_text(json.dumps(record))
+    # only a retired output raised in 0.4.0: nothing kept differs
+    failed = {"derived_failures": {"host dust": "ValueError: x"}, "flags": then["flags"] | {"derived_failed": True}}
+    failed["warning_codes"] = [*codes, "dusty", "derived_failed"]
+    (folder / "result.json").write_text(json.dumps(then | failed))
+    assert rerun(folder, load_model(ARCHIVE))[0] == []
+    moved = then | {"best_match": then["best_match"] | {"redshift": then["best_match"]["redshift"] + 0.5}}
+    (folder / "result.json").write_text(json.dumps(moved))
+    assert rerun(folder, load_model(ARCHIVE))[0][0].startswith("closest_match.redshift: ")  # compared by its new name
+    (folder / "result.json").write_text(json.dumps(then | {"p_ia": then["p_ia"] + 0.1}))
+    with pytest.raises(SystemExit, match="1 of 1 saved transients differ"):
+        main(["rerun", str(folder), "--model", str(ARCHIVE)])
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[0] == "a_masked_block: differs" and shown[1].startswith("  p_ia: ")
+    assert shown[2:] == [f"  {line}" for line in versions]
+
+
+@pytest.mark.filterwarnings("ignore:the error scale could not be measured")
+def test_a_result_saved_in_earlier_words_reruns_the_same(tmp_path, capsys, monkeypatch):
+    pytest.importorskip("torch")
+    from strider import derived, posterior
+    from strider.model import load_model
+    from strider.saved import rerun, saved_folder
+
+    real = posterior.match
+
+    def disagreeing(*args, **kwargs):
+        return real(*args, **kwargs) | {"warnings": ["shape and light-curve scores disagree"]}
+
+    def broken(*args):
+        raise ValueError("not today")
+
+    monkeypatch.setattr(posterior, "match", disagreeing)
+    monkeypatch.setattr(derived.Derived, "noise_scale", broken)
+    kept = tmp_path / "saved"
+    main(["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "--only", "sn_ia", "--save-transient", str(kept)])
+    assert "zip a transient's folder to attach it to an issue" in capsys.readouterr().out
+    folder = saved_folder(kept, "sn_ia")
+    saved = json.loads((folder / "result.json").read_text())
+    assert saved["derived_failures"] == {"error scale": "ValueError: not today"}
+    assert saved["warnings"][0] == "shape and light-curve scores disagree"
+    then = saved | {"derived_failures": {"noise scale": "ValueError: not today"}}  # as earlier versions worded them
+    then["warnings"] = ["shape and light curve disagree", *saved["warnings"][1:]]
+    (folder / "result.json").write_text(json.dumps(then))
+    assert rerun(folder, load_model(ARCHIVE))[0] == []
+    (folder / "result.json").write_text(json.dumps(then | {"derived_failures": {"noise level": "ValueError: x"}}))
+    assert "derived_failures.noise level: missing now" in rerun(folder, load_model(ARCHIVE))[0]
+
+
+def test_a_transient_saved_by_0_4_0_with_a_peak_date_alone_reruns_the_same(tmp_path, capsys):
+    pytest.importorskip("torch")
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from dataclasses import replace
+
+    from strider.io import read_spectra, write_spectra
+    from strider.model import load_model
+    from strider.saved import rerun, saved_folder
+
+    example = read_spectra(cli.EXAMPLE)
+    write_spectra(
+        {"sn_ia": replace(example["sn_ia"], peak_mjd=61942.2, peak_mjd_error=3.0)}, tmp_path / "dated.parquet"
+    )
+    kept, model = tmp_path / "saved", load_model(ARCHIVE)
+    main(
+        [
+            "classify",
+            str(tmp_path / "dated.parquet"),
+            "--model",
+            str(ARCHIVE),
+            "--only",
+            "sn_ia",
+            "--save-transient",
+            str(kept),
+        ]
+    )
+    main(
+        [
+            "classify",
+            str(cli.EXAMPLE),
+            "--model",
+            str(ARCHIVE),
+            "--only",
+            "a_masked_block",
+            "--peak-date",
+            "62650,3",
+            "--save-transient",
+            str(kept),
+        ]
+    )
+    capsys.readouterr()
+    for key, settings in (("sn_ia", {}), ("a_masked_block", {"peak_mjd_error": None})):  # its date, or the run's
+        folder = saved_folder(kept, key)
+        record = json.loads((folder / "record.json").read_text())
+        record["settings"] |= {"strider_version": "0.4.0", "schema_version": 4} | settings
+        (folder / "record.json").write_text(json.dumps(record))
+        table = pq.read_table(folder / "spectra.parquet")
+        empty = pa.nulls(len(table), pa.float64())
+        table = table.set_column(table.column_names.index("peak_mjd_error"), "peak_mjd_error", empty)
+        pq.write_table(table, folder / "spectra.parquet")  # as 0.4.0 saved a date given alone
+        differences, versions = rerun(folder, model)
+        assert differences == [] and "peak date error: 3 days, as 0.4.0 assumed" in versions, (key, differences)
+    with pytest.raises(ValueError, match="without a peak_mjd_error"):
+        read_spectra(saved_folder(kept, "sn_ia") / "spectra.parquet")  # new input stays strict
+    (saved_folder(kept, "a_masked_block") / "record.json").write_text("{")  # one that cannot be read
+    with pytest.raises(SystemExit, match="1 of 2 could not be rerun"):
+        main(["rerun", str(kept), "--model", str(ARCHIVE)])
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[0].startswith("a_masked_block: could not be rerun: ") and shown[1] == "sn_ia: the same"
+
+
+def test_a_peak_date_without_its_error_fails_its_transient_alone_unless_the_command_gives_one(
+    stand_in, tmp_path, capsys
+):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    rows = pq.read_table(cli.EXAMPLE).to_pylist()
+    first = rows[0]["object_id"]
+    dated = [row | {"peak_mjd": 61942.2 if row["object_id"] == first else None, "peak_mjd_error": None} for row in rows]
+    pq.write_table(pa.Table.from_pylist(dated), tmp_path / "dated.parquet")
+    main(["classify", str(tmp_path / "dated.parquet")])
+    out = capsys.readouterr().out
+    assert f"x {first}: not classified. it gives a peak_mjd without a peak_mjd_error" in out
+    assert out.count("  Class  ") == 2  # the others classified
+    main(["classify", str(tmp_path / "dated.parquet"), "--peak-date", "61950,5"])  # it replaces the table's dates
+    assert "not classified" not in capsys.readouterr().out
+    assert (stand_in.options["peak_mjd"], stand_in.options["peak_mjd_error"]) == (61950.0, 5.0)
+    one = tmp_path / "one.csv"
+    one.write_text("mjd,wavelength,flux,error,peak_mjd\n61942,10000,1,0.1,61942\n61942,11000,1,0.1,61942\n")
+    message = f"{one}: the table gives a peak_mjd without a peak_mjd_error. Give the peak date's error"
+    with pytest.raises(SystemExit, match=message):
+        main(["classify", str(one)])
+
+
 def test_rerun_finds_a_change_in_any_part_of_a_result(tmp_path, capsys):
     pytest.importorskip("torch")
     from strider.saved import rerun, saved_folder
@@ -544,7 +811,10 @@ def test_rerun_finds_a_change_in_any_part_of_a_result(tmp_path, capsys):
         (lambda r: r["redshift_posterior"].__setitem__(5, r["redshift_posterior"][5] + 0.01), "redshift_posterior"),
         (lambda r: r.__setitem__("redshift_err_high", r["redshift_err_high"] + 0.01), "redshift_err_high"),
         (lambda r: r.__setitem__("spectra_used", r["spectra_used"][1:]), "spectra_used"),
-        (lambda r: r["best_match"].__setitem__("redshift", r["best_match"]["redshift"] + 0.01), "best_match.redshift"),
+        (
+            lambda r: r["closest_match"].__setitem__("redshift", r["closest_match"]["redshift"] + 0.01),
+            "closest_match.redshift",
+        ),
     ):
         changed = json.loads(json.dumps(saved))
         change(changed)
@@ -607,26 +877,6 @@ def test_classify_passes_its_options_on_and_refuses_the_ones_it_no_longer_has(st
     assert options["host_redshift_outlier"] == 0.03 and "chunk" not in options
     with pytest.raises(SystemExit, match="unknown class 'Iz'; the classes are Ia, 91bg, Iax, IIP"):
         main(["classify", str(cli.EXAMPLE), "--class", "Iz"])
-    for removed in (
-        ["--batch", "2"],
-        ["--full-scan"],
-        ["--error-scale=1.5"],
-        ["--light-curve-errors", "correct"],
-        ["--classes", "Ia"],
-        ["--class-prior", "Ia=1"],
-        ["--host-redshift-outlier", "0.1"],
-        ["--evidence-maps", "maps.h5"],
-        ["--save-every", "10"],
-    ):
-        with pytest.raises(SystemExit) as excinfo:
-            main(["classify", str(cli.EXAMPLE), *removed])
-        name = removed[0].split("=")[0]
-        assert excinfo.value.code == 2 and f"error: {name} was removed: {cli.REMOVED[name]}" in capsys.readouterr().err
-    with pytest.raises(SystemExit) as excinfo:
-        main(["check", "--full-scan"])
-    assert (
-        excinfo.value.code == 2 and "--full-scan was removed: there is one peak-date search" in capsys.readouterr().err
-    )
 
 
 def test_an_unknown_device_and_a_report_with_a_results_file_are_refused_plainly(stand_in, tmp_path, capsys):
@@ -722,7 +972,7 @@ def test_spectra_chosen_by_date_and_a_run_that_cannot_resume_with_another_choice
     ):
         with pytest.raises(SystemExit, match=message):
             main(["classify", str(cli.EXAMPLE), *options])
-    with pytest.raises(SystemExit, match="no object could be classified"):
+    with pytest.raises(SystemExit, match="no transient could be classified"):
         main(["classify", str(cli.EXAMPLE), "--end", str(dates[0] - 1), "-o", str(tmp_path / "none.parquet")])
     assert "no spectrum was taken up to MJD" in capsys.readouterr().out  # each transient's reason, from a table
 
@@ -769,10 +1019,10 @@ def test_a_results_file_from_the_command_line_holds_every_output(stand_in, tmp_p
         assert "Classified 3 of 3 transients" in capsys.readouterr().out
     rows = pq.read_table(tmp_path / "out.parquet").to_pylist()
     assert [row["object_id"] for row in rows] == ["sn_ia", "masked_and_bad_pixels", "a_masked_block"]
-    assert rows[0]["sn_ia_x1"] == result("sn_ia").sn_ia_x1 and rows[1]["dusty"] is True
+    assert rows[0]["peak_mjd"] == result("sn_ia").peak_mjd and rows[1]["phase"] == result("dusty").phase
     found = json.loads((tmp_path / "out.json").read_text(), parse_constant=lambda name: pytest.fail(name))
     assert found["a_masked_block"]["closest_templates"][0]["name"] == "SN 2013by"
-    assert found["sn_ia"]["status"] == "ok" and found["sn_ia"]["schema_version"] == 4
+    assert found["sn_ia"]["status"] == "ok" and found["sn_ia"]["schema_version"] == 5
 
 
 def test_an_open_redshift_range_is_recorded_as_null_and_a_saved_transient_reruns_with_it(stand_in, tmp_path, capsys):
@@ -803,9 +1053,9 @@ def test_a_peak_date_from_the_command_line_goes_to_every_transient_and_into_the_
 ):
     from strider import runs
 
-    main(["classify", str(cli.EXAMPLE), "--peak-date", "61942.2", "-o", str(tmp_path / "out.parquet")])
+    main(["classify", str(cli.EXAMPLE), "--peak-date", "61942.2,3", "-o", str(tmp_path / "out.parquet")])
     capsys.readouterr()
-    assert (stand_in.options["peak_mjd"], stand_in.options["peak_mjd_error"]) == (61942.2, 3.0)  # 3 days if left out
+    assert (stand_in.options["peak_mjd"], stand_in.options["peak_mjd_error"]) == (61942.2, 3.0)
     settings = runs.read_record(tmp_path / "out.parquet")["settings"]
     assert (settings["peak_mjd"], settings["peak_mjd_error"]) == (61942.2, 3.0)
     main(["classify", str(cli.EXAMPLE), "--peak-date", "61942.2,5"])
@@ -820,8 +1070,10 @@ def test_a_peak_date_from_the_command_line_goes_to_every_transient_and_into_the_
         runs._resumable(saved, later, tmp_path)
     monkeypatch.setattr(cli, "load", lambda *args: pytest.fail("the model was loaded"))
     for wrong in ("61942,0", "soon", "61942,3,1", "nan"):
-        with pytest.raises(SystemExit, match="--peak-date takes MJD or MJD,DAYS, such as 61942 or 61942,5"):
+        with pytest.raises(SystemExit, match="--peak-date takes MJD,DAYS, such as 61942,5"):
             main(["classify", str(cli.EXAMPLE), "--peak-date", wrong])
+    with pytest.raises(SystemExit, match="--peak-date 61942 has no error; give MJD,DAYS. Give the peak date's error"):
+        main(["classify", str(cli.EXAMPLE), "--peak-date", "61942"])
 
 
 def test_a_saved_transient_reruns_with_its_chosen_spectra_and_its_peak_date(stand_in, tmp_path, capsys):
@@ -853,7 +1105,7 @@ def test_errors_say_plainly_what_went_wrong(stand_in, tmp_path, monkeypatch, cap
         return run
 
     monkeypatch.setattr(cli, "classify", raising(BrokenProcessPool("a child process terminated abruptly")))
-    with pytest.raises(SystemExit, match="a worker process stopped, most likely out of memory .about 4-5 GB each"):
+    with pytest.raises(SystemExit, match="a worker process stopped, most likely out of memory .about 7 GB each"):
         main(["classify", "spectra.parquet", "--workers", "8", "-o", "out.parquet"])
     monkeypatch.setattr(cli, "classify", raising(PermissionError(13, "Permission denied", "out.parquet")))
     with pytest.raises(SystemExit) as excinfo:
@@ -871,7 +1123,7 @@ def test_errors_say_plainly_what_went_wrong(stand_in, tmp_path, monkeypatch, cap
 def test_a_run_that_classifies_nothing_still_writes_its_record(tmp_path, capsys):
     pytest.importorskip("torch")
     run = tmp_path / "run"
-    with pytest.raises(SystemExit, match="no object could be classified"):
+    with pytest.raises(SystemExit, match="no transient could be classified"):
         main(["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "-o", str(run), "--start", "70000"])
     assert json.loads((run / "run.json").read_text())["summary"]["status"] == {"failed": 3}
 
@@ -899,7 +1151,7 @@ def test_workers_on_a_gpu_and_a_julian_date_are_refused_in_the_command_s_terms(s
     for options, message in (
         (["--device", "mps", "--workers", "2"], "--workers runs on CPU cores and does not go with --device mps"),
         (["--workers", "0"], "--workers needs at least 1"),
-        (["--peak-date", "2461942"], "--peak-date 2461942 looks like a JD, not an MJD; give MJD = JD − 2400000.5, "),
+        (["--peak-date", "2461942,3"], "--peak-date 2461942 looks like a JD, not an MJD; give MJD = JD − 2400000.5, "),
     ):
         with pytest.raises(SystemExit, match=message):
             main(["classify", str(cli.EXAMPLE), *options])
@@ -980,7 +1232,8 @@ def test_a_failed_transient_s_reason_reads_plainly(stand_in, tmp_path, capsys):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     rows = pq.read_table(cli.EXAMPLE).to_pylist()
-    broken = [row | {"peak_mjd": "soon" if row["object_id"] == "a_masked_block" else None} for row in rows]
+    soon = {"peak_mjd": "soon", "peak_mjd_error": 3.0}
+    broken = [row | (soon if row["object_id"] == "a_masked_block" else dict.fromkeys(soon)) for row in rows]
     pq.write_table(pa.Table.from_pylist(broken), tmp_path / "broken.parquet")
     main(["classify", str(tmp_path / "broken.parquet")])
     out = capsys.readouterr().out
@@ -990,7 +1243,7 @@ def test_a_failed_transient_s_reason_reads_plainly(stand_in, tmp_path, capsys):
 def test_the_model_cache_names_each_release_s_file():
     import hashlib
 
-    assert registry.model_path("strider-15class").name == "strider-15class-3.0.tar.gz"
+    assert registry.model_path("strider-15class").name == "strider-15class-0.5.tar.gz"
     assert registry.model_path("not-released").name == "not-released.tar.gz"
     assert hashlib.sha256(b"").hexdigest() != registry.MODELS["strider-15class"]["sha256"]
 
@@ -1020,14 +1273,35 @@ def accumulating(*options):
     return ["classify", str(cli.EXAMPLE), "--model", str(ARCHIVE), "--accumulate", *options]
 
 
+def test_every_line_of_the_bundled_examples_fits_80_columns(monkeypatch, capsys):
+    pytest.importorskip("torch")
+    import re
+
+    from strider import terminal
+
+    for fancy in (False, True):
+        if fancy:  # framed and coloured, as in a terminal
+            monkeypatch.setattr(terminal, "interactive", lambda: True)
+            monkeypatch.setattr(terminal.Style, "__init__", lambda self, stream: setattr(self, "fancy", True))
+        for source in (cli.EXAMPLE.with_suffix(".csv"), cli.EXAMPLE):
+            for options in ([], ["--report"], ["--report", "--accumulate"]):
+                main(["classify", str(source), "--model", str(ARCHIVE), *options])
+                out, err = capsys.readouterr()
+                lines = re.sub(r"\033\[[0-9;]*m", "", out + err.split("\r")[0]).splitlines()
+                assert lines and all(len(line) <= 80 for line in lines), [line for line in lines if len(line) > 80]
+                assert (
+                    "SPECTRUM BY SPECTRUM" if fancy else "Spectrum by spectrum"
+                ) in out or "--accumulate" not in options
+
+
 def test_accumulate_builds_up_over_the_spectra_each_result_used(tmp_path, capsys):
     pq = pytest.importorskip("pyarrow.parquet")
     pytest.importorskip("torch")
     main(accumulating("--only", "sn_ia", "--max-spectra", "4"))
     out = capsys.readouterr().out
-    summary, table = out.split("\n\nHow it built up as the spectra arrived\n")
+    summary, table = out.split("\n\n  Spectrum by spectrum\n")
     assert [row.split()[0] for row in table.splitlines()[1:]] == ["1", "2", "3", "4"]
-    assert table.splitlines()[0].split()[-1] == "P(Ia)" and "4 of 11 observed spectra  over" in summary
+    assert table.splitlines()[0].split()[-2:] == ["Peak", "date"] and "4 of 11 observed spectra  over" in summary
     for chosen in (["--max-spectra", "4"], ["--start", "61930", "--end", "61990"], []):
         folder = tmp_path / ("_".join(chosen) or "all")
         main(accumulating("-o", str(folder), *chosen))

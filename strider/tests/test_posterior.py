@@ -252,7 +252,7 @@ def test_the_fit_s_two_parts_alone_favouring_different_answers_are_warned_of():
     apart in ln(1 + z) is a disagreement. The match itself does not change."""
     one, two = np.stack([bump(1.0, 3.0), np.zeros_like(GRID)]), np.stack([np.zeros_like(GRID), bump(1.0, 3.0)])
     found = match(second=4.0, free=one, tied=two)
-    assert found["warnings"] == ["shape and light curve disagree"]
+    assert found["warnings"] == ["shape and light-curve scores disagree"]
     assert found["warning_codes"] == ["shape_light_curve_disagree"]
     assert found["confidence_gap"] == pytest.approx(4.0)
     assert match(second=4.0, free=one, tied=0.3 * two)["warnings"] == []  # the tied part alone too weak

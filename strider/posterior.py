@@ -15,6 +15,7 @@ __all__ = [
     "cell_widths",
     "fit_parts",
     "fuse",
+    "match_score",
     "match",
     "class_groups",
     "prior_change",
@@ -41,13 +42,22 @@ TIED = 1e-9
 # ln(1 + z); each is informative if its best class leads by INFORMATIVE or more
 MODE_SEPARATION, INFORMATIVE = 0.05, 1.0
 DAMAGED = "the package is damaged. Download it again"
-# the groups of classes the group confidence reads; a class in none is a group of its own
+# the groups of classes: their probabilities, the group confidence and the match quality read them; a class in none
+# is a group of its own
 GROUPS = {
     "SN Ia": ("Ia",),
-    "peculiar SN Ia": ("91bg", "Iax"),
-    "hydrogen-rich SN II": ("IIP", "IIL", "IIn"),
-    "stripped-envelope": ("IIb", "Ib", "Ic", "Ic-BL"),
-    "rare classes": ("SLSN", "TDE", "ILOT", "KN", "PISN"),
+    "Peculiar Ia": ("91bg", "Iax"),
+    "SN II": ("IIP", "IIL", "IIn"),
+    "Stripped-envelope": ("IIb", "Ib", "Ic", "Ic-BL"),
+    "Rare": ("SLSN", "TDE", "ILOT", "KN", "PISN"),
+}
+SHORT_GROUPS = {"Peculiar Ia": "Pec. Ia", "Stripped-envelope": "Stripped"}  # where a full name does not fit
+# the groups' names in the match reference of packages made before STRIDER 0.5.0
+FORMER_GROUPS = {
+    "peculiar SN Ia": "Peculiar Ia",
+    "hydrogen-rich SN II": "SN II",
+    "stripped-envelope": "Stripped-envelope",
+    "rare classes": "Rare",
 }
 
 
@@ -118,6 +128,19 @@ def fuse(fit, time_series, training, fit_weight, time_series_weight):
     return _normalise(fused)
 
 
+def match_score(
+    free, tied, time_series, training, fit_weight, time_series_weight, grid, *, classes=None, redshift_bounds=None
+):
+    """The match score a E + w log P_net (E = ``free`` + ``tied``), (classes, z), on the trained cells within
+    ``classes`` ((classes,) bool) and ``redshift_bounds`` (low, high); -inf elsewhere."""
+    allowed = _allowed(training, grid, classes, redshift_bounds)
+    time_series = np.asarray(time_series, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        fit = np.asarray(free, dtype=np.float64) + np.asarray(tied, dtype=np.float64)
+        score = fit_weight * fit + time_series_weight * time_series
+    return np.where(allowed & np.isfinite(fit) & np.isfinite(time_series), score, -np.inf)
+
+
 def match(
     free,
     tied,
@@ -134,34 +157,37 @@ def match(
 ):
     """The best match before any prior, and the class confidence.
 
-    The match score a E + w log P_net (E = ``free`` + ``tied``) is read on the trained cells within ``classes``
-    ((classes,) bool) and ``redshift_bounds`` (low, high). The confidence gap is how far the best class leads the best
+    The match score (`match_score`) is read on the trained cells within ``classes`` ((classes,) bool) and
+    ``redshift_bounds`` (low, high). The confidence gap is how far the best class leads the best
     other class allowed, each at its own best redshift; ``levels`` turn it into high, medium or low. With ``groups``
-    (`class_groups`) the group confidence is read the same way, against the best class outside the group. The shape
-    and light curve disagree when A and B, each alone on every trained class in the range, are informative and pick
-    different classes or redshifts.
+    (`class_groups`) the group confidence is read the same way, against the best class outside the best match's
+    group. The shape and light-curve scores disagree when A and B, each alone on every trained class in the range, are
+    informative and pick different classes or redshifts. The class each score prefers is read like the best match,
+    each score on its own.
 
     Returns
     -------
     dict
         ``best_class``, ``best_redshift``, ``next_best_class`` (None with no other class allowed),
-        ``confidence_gap``, ``class_confidence``, ``group``, ``group_confidence_gap``, ``group_confidence``,
-        ``warnings`` and ``warning_codes``.
+        ``confidence_gap``, ``class_confidence``, ``group_confidence_gap``, ``group_confidence``, ``warnings``,
+        ``warning_codes`` and ``preferred_classes``, the class the time-series network, A and B each prefer (None
+        where a score has no allowed cell).
     """
     x = np.log1p(np.asarray(grid, dtype=np.float64))
     scored = np.isfinite(training)
     if redshift_bounds is not None:
         scored = scored & np.isfinite(redshift_range_log_prior(grid, *redshift_bounds))
-    allowed = scored if classes is None else scored & np.asarray(classes, dtype=bool)[:, None]
-    free, tied = np.asarray(free, dtype=np.float64), np.asarray(tied, dtype=np.float64)
-    time_series = np.asarray(time_series, dtype=np.float64)
-    with np.errstate(invalid="ignore"):
-        fit = free + tied
-        score = np.where(
-            allowed & np.isfinite(fit) & np.isfinite(time_series),
-            fit_weight * fit + time_series_weight * time_series,
-            -np.inf,
-        )
+    score = match_score(
+        free,
+        tied,
+        time_series,
+        training,
+        fit_weight,
+        time_series_weight,
+        grid,
+        classes=classes,
+        redshift_bounds=redshift_bounds,
+    )
     if not np.isfinite(score).any():
         raise ValueError("no class allowed has training transients within the redshift range; allow more of them")
     best, k = _best(score)
@@ -173,26 +199,44 @@ def match(
     (free_class, free_z), (tied_class, tied_z) = (_best(part) for part in alone)
     informative = all(_next_best(part, top)[1] >= INFORMATIVE for part, top in zip(alone, (free_class, tied_class)))
     if informative and (free_class != tied_class or abs(x[free_z] - x[tied_z]) >= MODE_SEPARATION):
-        warnings.append("shape and light curve disagree")
+        warnings.append("shape and light-curve scores disagree")
         codes.append("shape_light_curve_disagree")
-    group, group_gap = None, np.nan
+    group_gap = np.nan
     if groups is not None:
-        group = groups[best]
         top = score.max(axis=1)
-        outside = np.where([name != group for name in groups], top, -np.inf).max()
+        outside = np.where([name != groups[best] for name in groups], top, -np.inf).max()
         group_gap = float(top[best] - outside) if np.isfinite(outside) else np.nan
+    allowed = _allowed(training, grid, classes, redshift_bounds)
     return {
         "best_class": best,
         "best_redshift": _inside(grid[k], redshift_bounds),
         "next_best_class": following,
         "confidence_gap": gap,
         "class_confidence": _level(gap, levels),
-        "group": group,
         "group_confidence_gap": group_gap,
-        "group_confidence": None if group is None else _level(group_gap, levels),
+        "group_confidence": None if groups is None else _level(group_gap, levels),
         "warnings": warnings,
         "warning_codes": codes,
+        "preferred_classes": [_preferred(part, allowed) for part in (time_series, free, tied)],
     }
+
+
+def _allowed(training, grid, classes=None, redshift_bounds=None):
+    """The trained cells within ``classes`` ((classes,) bool) and ``redshift_bounds`` (low, high)."""
+    allowed = np.isfinite(training)
+    if redshift_bounds is not None:
+        allowed = allowed & np.isfinite(redshift_range_log_prior(grid, *redshift_bounds))
+    if classes is not None:
+        allowed = allowed & np.asarray(classes, dtype=bool)[:, None]
+    return allowed
+
+
+def _preferred(score, allowed):
+    """The class a score prefers on the ``allowed`` cells, each class at its own best redshift; None with no finite
+    score there."""
+    score = np.asarray(score, dtype=np.float64)
+    score = np.where(allowed & np.isfinite(score), score, -np.inf)
+    return _best(score)[0] if np.isfinite(score).any() else None
 
 
 def class_groups(classes):

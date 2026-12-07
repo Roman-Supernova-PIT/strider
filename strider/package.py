@@ -4,7 +4,14 @@ checked `Package`. docs/models.rst describes the models.
 A package is refused unless every check passes: each file matches its checksum in ``SHA256SUMS``, the format is one
 this STRIDER reads, the fingerprint matches the files, every declared setting is one this STRIDER implements, with
 the value it fixes (`implemented`), and every file is for the model's classes, wavelength bins and redshifts.
-`REQUIRED`, `OPTIONAL` and `ARRAYS` list the files of a package.
+`REQUIRED`, `OPTIONAL` and `ARRAYS` list the files of a package, and `OPTIONAL_ARRAYS` the arrays a file may add.
+
+``package.json`` may give every class's working S/N, ``working_snr``: the S/N per 100 Å from which the class was
+shown to be classified reliably in simulations, null where none was (or too few simulated transients). Like the rest of
+``package.json`` it is not part of the fingerprint, as it changes no number of a result. ``model_config.json`` may give
+``fit.no_edge``, the classes whose templates the light-curve score reads only at their own phases.
+``fit_templates.npz`` may hold the prism's ``native`` pixels and its ``resolution``, both or neither; with them the
+joint fit puts its templates in the wavelength bins as the prism sees them (`strider.spectral_fit.template_rows`).
 """
 
 import hashlib
@@ -49,8 +56,6 @@ REQUIRED = (
     "comparison_templates.npz",
     "time_series_priors.npy",
     "time_series_error_profile.npy",
-    "salt_templates.npz",
-    "salt_colour_law.npz",
     "template_names.json",
     "MODEL_CARD.md",
     "SHA256SUMS",
@@ -74,12 +79,14 @@ ARRAYS = {
     ),
     "fit_errors.npz": ("f", "colour"),
     "comparison_templates.npz": ("cls", "template", "bin", "rest", "edges", "wave"),
-    "salt_templates.npz": ("cls", "template", "bin", "rest", "rest_grid", "centres", "edges", "wave"),
-    "salt_colour_law.npz": ("wave", "colorlaw"),
     "match_reference.npz": ("spectra", "light_curve", "snr", "group"),
 }
-RANGED = ("peak_mjd", "sn_ia_x1", "sn_ia_c")  # the quantities whose 68% ranges a model may scale
-MAX_BYTES = 2 * 10**9  # the most a package's files may hold, as they are read into memory (the released one: 0.2 GB)
+# the arrays a file may hold besides, all or none: the prism's native pixels (2, pixels: observed Å edges) and its
+# resolution (2, points: observed Å, R)
+OPTIONAL_ARRAYS = {"fit_templates.npz": ("native", "resolution")}
+RANGED = ("peak_mjd",)  # the quantities whose 68% ranges a model may scale
+UNSTATED = ("fit.no_edge",)  # the settings a package may leave out: no class then
+MAX_BYTES = 2 * 10**9  # the most a package's files may hold, as they are read into memory
 UPGRADE = "Upgrade STRIDER (git pull, then pip install .), or use a model package made for this version"
 DAMAGED = "the package is damaged. Download it again"
 ANY = None
@@ -100,7 +107,7 @@ INPUT_SETTINGS = {
 
 def implemented():
     """The ``section.name`` keys a package's ``model_config.json`` may declare, with the value this STRIDER fixes for
-    each (ANY for any value); any other key is refused."""
+    each (ANY for any value); any other key is refused, and each but those of `UNSTATED` is needed."""
     from .derived import SETTINGS as DERIVED
     from .spectral_fit import SETTINGS
 
@@ -119,12 +126,9 @@ def implemented():
         "fusion.free_brightness_ratio": ANY,
         "fusion.exposure_scale": ANY,
         "fusion.class_floor": ANY,
+        "fit.no_edge": ANY,
         "class_confidence.high": ANY,
         "class_confidence.medium": ANY,
-        "derived.template_av": ANY,
-        "derived.colour_spread": ANY,
-        "derived.colour_spread_default": ANY,
-        "derived.sn_ia_x1": ANY,
         "derived.range_scale": ANY,
         "derived.noise_scale_range": ANY,
     } | fixed
@@ -141,7 +145,7 @@ class Package:
     fit: the joint spectral fit's ``templates``, ``light_curves`` and ``errors`` (dicts of arrays) and error ``profile``
     comparison: the template similarity's ``state`` and ``templates``
     time_series: the networks' ``states``, training ``priors`` (networks, classes, z) and error ``profile``
-    derived: the derived outputs' ``sn_ia_templates``, ``colour_law``, template ``names`` and ``reference`` scores
+    derived: the derived outputs' template ``names`` and ``reference`` scores
     files_sha256: the sha256 of ``SHA256SUMS``, which identifies every file of the package
     """
 
@@ -232,8 +236,20 @@ def _check(path, files):
             "same, each once; " + DAMAGED
         )
     if classes[0] != "Ia":
+        raise ValueError(f"model_config.json's first class is {classes[0]!r}; it must be Ia; " + DAMAGED)
+    no_edge = config["fit"].get("no_edge", [])
+    if not (isinstance(no_edge, list) and _distinct_classes(no_edge, classes)):
         raise ValueError(
-            f"model_config.json's first class is {classes[0]!r}; it must be Ia, the class of the SN Ia templates; "
+            f"model_config.json's fit.no_edge is {no_edge!r}; it must list classes of the model, each once; " + DAMAGED
+        )
+    working = info.get("working_snr", dict.fromkeys(classes))
+    if not (
+        isinstance(working, dict)
+        and set(working) == set(classes)
+        and all(value is None or (_number(value) and value >= 0) for value in working.values())
+    ):
+        raise ValueError(
+            "package.json's working_snr must give every class of the model an S/N per 100 Å of 0 or more, or null; "
             + DAMAGED
         )
     priors = json.loads(files["priors.json"])
@@ -266,8 +282,6 @@ def _check(path, files):
         "profile": _profile("time_series_error_profile.npy", files, rows),
     }
     derived = {
-        "sn_ia_templates": arrays["salt_templates.npz"],
-        "colour_law": arrays["salt_colour_law.npz"],
         "names": json.loads(files["template_names.json"]),
         "reference": arrays.get("match_reference.npz"),
     }
@@ -329,7 +343,8 @@ def _check_files(files):
     for name, digest in listed.items():
         if name not in files or hashlib.sha256(files[name]).hexdigest() != digest:
             raise ValueError(f"{name} is missing or does not match its checksum; {DAMAGED}")
-    unknown = sorted(set(files) - set(REQUIRED) - set(OPTIONAL) - {name for name in files if NETWORK.fullmatch(name)})
+    known = {*REQUIRED, *OPTIONAL}
+    unknown = sorted(set(files) - known - {name for name in files if NETWORK.fullmatch(name)})
     if unknown:
         raise ValueError(f"the package holds {', '.join(unknown)}, which this STRIDER does not read. " + UPGRADE)
     return listed
@@ -347,6 +362,8 @@ def _check_implemented(config):
         )
     for key, allowed in allowed_values.items():
         if key not in declared:
+            if key in UNSTATED:
+                continue
             raise ValueError(f"model_config.json lacks {key}; " + DAMAGED)
         if allowed is not ANY and declared[key] not in allowed:
             raise ValueError(
@@ -356,15 +373,20 @@ def _check_implemented(config):
 
 
 def _arrays(name, data):
-    """The arrays of an ``.npz`` file, which must be those `ARRAYS` lists for it."""
+    """The arrays of an ``.npz`` file, which must be those `ARRAYS` lists for it, and all or none of those
+    `OPTIONAL_ARRAYS` lists."""
     with np.load(io.BytesIO(data), allow_pickle=False) as found:
         arrays = {key: found[key] for key in found.files}
     missing = [key for key in ARRAYS[name] if key not in arrays]
     if missing:
         raise ValueError(f"{name} lacks {', '.join(missing)}; " + DAMAGED)
-    extra = sorted(set(arrays) - set(ARRAYS[name]))
+    optional = OPTIONAL_ARRAYS.get(name, ())
+    extra = sorted(set(arrays) - set(ARRAYS[name]) - set(optional))
     if extra:
         raise ValueError(f"{name} holds {', '.join(extra)}, which this STRIDER does not read. " + UPGRADE)
+    given = [key for key in optional if key in arrays]
+    if given and len(given) < len(optional):
+        raise ValueError(f"{name} holds {', '.join(given)} but not all of {', '.join(optional)}; " + DAMAGED)
     return arrays
 
 
@@ -408,6 +430,8 @@ def _check_fit(fit, classes, grid):
         raise ValueError("fit_templates.npz has rest wavelengths not in even steps; " + DAMAGED)
     if templates["rest"].shape[1] != len(rest_grid):
         raise ValueError("fit_templates.npz has templates not on its rest wavelengths; " + DAMAGED)
+    if "native" in templates:
+        _check_prism(templates["native"], templates["resolution"])
     if not (
         _increasing(centres) and len(edges) == len(centres) + 1 and edges[0] <= centres[0] < centres[-1] <= edges[-1]
     ):
@@ -444,6 +468,34 @@ def _check_fit(fit, classes, grid):
         raise ValueError("fit_errors.npz has a colour freedom that is not one positive number; " + DAMAGED)
 
 
+def _check_prism(native, resolution):
+    """The prism's native pixels, (2, pixels) observed-wavelength edges with pixels centred in every wavelength bin,
+    and its resolution, (2, points) R above 0 at increasing observed wavelengths."""
+    edges = preprocess.ROW_EDGES
+    pixels = native.ndim == 2 and len(native) == 2 and native.shape[1] > 0 and np.isfinite(native).all()
+    if not (
+        pixels
+        and (native[0] > 0).all()
+        and (native[0] < native[1]).all()
+        and set(range(len(edges) - 1)) <= set(np.searchsorted(edges, 0.5 * (native[0] + native[1]), "right") - 1)
+    ):
+        raise ValueError(
+            "fit_templates.npz's native does not give the prism's pixels as wavelength edges (2, pixels), with "
+            "pixels centred in every wavelength bin; " + DAMAGED
+        )
+    if not (
+        resolution.ndim == 2
+        and len(resolution) == 2
+        and _increasing(resolution[0])
+        and np.isfinite(resolution[1]).all()
+        and (resolution[1] > 0).all()
+    ):
+        raise ValueError(
+            "fit_templates.npz's resolution does not give the prism's R above 0 at increasing wavelengths "
+            "(2, points); " + DAMAGED
+        )
+
+
 def _check_time_series(priors, files, classes, cells):
     """The networks: one file each, numbered from 0, as many as their priors; each prior a finite, non-negative map
     over the model's classes and redshifts, every network starting each class at the same redshift."""
@@ -466,29 +518,17 @@ def _check_time_series(priors, files, classes, cells):
 
 
 def _check_derived(derived, settings, classes):
-    """The derived outputs' files and settings: SN Ia templates, one x1 each; a colour law; template names; colour
-    spreads; range scales; two noise-scale ranges; and reference scores with their S/N and class group."""
-    templates = derived["sn_ia_templates"]
-    _check_templates("salt_templates.npz", templates, classes, INPUT_SETTINGS["rows"])
-    keys = np.unique(np.asarray(templates["template"]))
-    if np.any(templates["cls"] != 0) or len(settings["sn_ia_x1"]) != len(keys):
-        raise ValueError(
-            "salt_templates.npz does not hold SN Ia templates, one for each x1 of model_config.json; " + DAMAGED
-        )
-    law = derived["colour_law"]
-    if not (_increasing(law["wave"]) and np.shape(law["colorlaw"]) == np.shape(law["wave"])):
-        raise ValueError("salt_colour_law.npz does not give the colour law at increasing wavelengths; " + DAMAGED)
+    """The derived outputs' files and settings: template names; range scales; two noise-scale ranges; and reference
+    scores with their S/N and class group."""
     names = derived["names"]
     if not (isinstance(names, dict) and all(isinstance(v, str) and k.isdigit() for k, v in names.items())):
         raise ValueError("template_names.json does not name templates by their number; " + DAMAGED)
-    spread = settings["colour_spread"]
-    numbers_ok = isinstance(spread, dict) and all(
-        _number(v) and v >= 0 for v in (*spread.values(), settings["colour_spread_default"])
-    )
-    if not (numbers_ok and set(spread) <= set(classes) and _number(settings["template_av"])):
-        raise ValueError("model_config.json's derived colour spreads are not for the model's classes; " + DAMAGED)
     scale = settings["range_scale"]
-    if not (isinstance(scale, dict) and set(scale) <= set(RANGED) and all(_scale(v, classes) for v in scale.values())):
+    if not (
+        isinstance(scale, dict)
+        and set(scale) <= set(RANGED)
+        and all(_scale(scale[name], classes) for name in RANGED if name in scale)
+    ):
         raise ValueError(
             f"model_config.json's range scales must be positive, for {', '.join(RANGED)}, each a number or one by "
             "class with a default; " + DAMAGED
@@ -503,7 +543,7 @@ def _check_derived(derived, settings, classes):
     reference = derived["reference"]
     if reference is not None:
         from .derived import MATCH_BANDS
-        from .posterior import class_groups
+        from .posterior import FORMER_GROUPS, class_groups
 
         parts = [np.asarray(reference[part]) for part in ARRAYS["match_reference.npz"]]
         snr, group = parts[2], parts[3]
@@ -512,12 +552,17 @@ def _check_derived(derived, settings, classes):
             and np.issubdtype(snr.dtype, np.floating)
             and np.isfinite(snr).all()
             and (snr >= MATCH_BANDS[0]).all()
-            and set(group.astype(str)) <= set(class_groups(classes))
+            and {FORMER_GROUPS.get(name, name) for name in group.astype(str)} <= set(class_groups(classes))
         ):
             raise ValueError(
                 "match_reference.npz does not give each reference transient's scores, its S/N from "
                 f"{MATCH_BANDS[0]:g} and its answer's class group; " + DAMAGED
             )
+
+
+def _distinct_classes(names, classes):
+    """Whether ``names`` are classes of the model, each once."""
+    return all(isinstance(name, str) for name in names) and len(set(names)) == len(names) and set(names) <= set(classes)
 
 
 def training_starts(priors):

@@ -8,6 +8,7 @@ torch = pytest.importorskip("torch")
 integrate = pytest.importorskip("scipy.integrate")
 
 from strider import spectral_fit as sf  # noqa: E402
+from strider.tests.synthetic_package import prism  # noqa: E402
 
 CLASSES = 3  # the third has no templates
 GRID = np.expm1(np.linspace(0.0, np.log1p(1.5), 24)).astype(np.float32)
@@ -126,6 +127,129 @@ def test_template_rows_average_each_row_and_drop_spectra_covering_too_few_rows()
     assert np.isfinite(at_half[:40]).all() and np.isnan(at_half[-5:]).all()
 
 
+def plain_rows(rest, rest_grid, redshifts):
+    """`template_rows` without the prism's pixels and resolution as packages before 0.5.0 were made with it."""
+    edges = np.log(sf.ROW_EDGES)
+    points = edges[:-1, None] + np.diff(edges)[:, None] * (np.arange(sf.ROW_POINTS) + 0.5) / sf.ROW_POINTS
+    out = np.empty((len(redshifts), len(rest), len(points)), np.float32)
+    for at, z in enumerate(redshifts):
+        x = (points - np.log1p(z)).ravel()
+        i = (x - rest_grid[0]) / (rest_grid[1] - rest_grid[0])
+        i0 = np.clip(np.floor(i).astype(int), 0, len(rest_grid) - 2)
+        r = i - i0
+        v = (1 - r) * rest[:, i0] + r * rest[:, i0 + 1]
+        v = np.where((i >= 0) & (i <= len(rest_grid) - 1), v, np.nan)
+        out[at] = v.reshape(len(rest), *points.shape).mean(-1)
+    out[np.isfinite(out).mean(-1) < sf.COVERAGE] = np.nan
+    return out
+
+
+def test_template_rows_without_the_prisms_pixels_and_resolution_are_as_before(inputs):
+    rest, rest_grid = inputs[0]["rest"], inputs[0]["rest_grid"]
+    rest = np.where(np.arange(len(rest_grid)) % 97 == 0, np.nan, rest).astype(np.float32)
+    assert np.array_equal(sf.template_rows(rest, rest_grid, GRID), plain_rows(rest, rest_grid, GRID), equal_nan=True)
+
+
+PRISM_REST = np.arange(np.log(3000.0), np.log(20000.0), 0.0015)
+PRISM_Z = [0.0, 0.35, 0.9, 1.6]
+
+
+def prism_spectra():
+    """Spectra with narrow features, one with a gap, one ending at 9000 Å, one without flux and one without flux in
+    the blue."""
+    lam = np.exp(PRISM_REST)
+    lines = 1 + sum(0.8 * np.exp(-0.5 * ((lam - at) / 25.0) ** 2) for at in (4100.0, 5900.0, 6563.0, 7700.0))
+    smooth = (lam / 5000.0) ** -1.5 * lines
+    return np.array(
+        [
+            smooth,
+            np.where((lam > 7000.0) & (lam < 7030.0), np.nan, smooth),
+            np.where(lam < 9000.0, smooth, np.nan),
+            np.zeros_like(lam),
+            np.where(lam < 6000.0, 0.0, smooth),
+        ],
+        np.float32,
+    )
+
+
+def prism_by_steps(rest, rest_grid, z, native, resolution):
+    """The wavelength bins as the prism sees them, step by step at one redshift: each spectrum blurred, the blurred
+    spectrum averaged over each pixel's points and the pixels over each bin, NaN carried through every step."""
+    x = rest_grid + np.log1p(z)
+    sigma = 1 / (np.sqrt(8 * np.log(2)) * np.interp(np.exp(x), *resolution))
+    blurred = np.empty(rest.shape)
+    for j in range(len(x)):
+        d = (x - x[j]) / sigma[j]
+        near = np.abs(d) <= 3
+        weight = np.exp(-0.5 * d[near] ** 2)
+        blurred[:, j] = rest[:, near].astype(float) @ (weight / weight.sum())
+    pixels = []
+    for lo, hi in np.log(native).T:
+        points = lo + (hi - lo) * (np.arange(sf.ROW_POINTS) + 0.5) / sf.ROW_POINTS - np.log1p(z)
+        on = (points >= rest_grid[0]).all() and (points <= rest_grid[-1]).all()
+        pixels.append([np.interp(points, rest_grid, b).mean() if on else np.nan for b in blurred])
+    pixels, centres = np.array(pixels), native.mean(0)
+    bins = np.array(
+        [pixels[(centres >= lo) & (centres < hi)].mean(0) for lo, hi in zip(sf.ROW_EDGES[:-1], sf.ROW_EDGES[1:])]
+    ).T
+    bins[np.isfinite(bins).mean(-1) < sf.COVERAGE] = np.nan
+    bins[~(np.abs(np.nan_to_num(bins)) > 0).any(-1)] = np.nan
+    return bins
+
+
+def test_template_rows_with_the_prisms_pixels_and_resolution_are_its_view_step_by_step():
+    native, resolution = prism().values()
+    rest = prism_spectra()
+    rows = sf.template_rows(rest, PRISM_REST, PRISM_Z, native, resolution)
+    assert rows.shape == (len(PRISM_Z), len(rest), 70) and rows.dtype == np.float32
+    for at, z in enumerate(PRISM_Z):
+        expected = prism_by_steps(rest, PRISM_REST, z, native, resolution)
+        assert np.array_equal(np.isnan(rows[at]), np.isnan(expected))
+        np.testing.assert_allclose(rows[at], expected, rtol=1e-5, atol=1e-6)
+    assert not np.allclose(rows[1, 0], sf.template_rows(rest[:1], PRISM_REST, [0.35])[0, 0], rtol=0.01)
+
+
+def test_the_prisms_bins_are_nan_where_its_blur_or_pixels_leave_the_spectrum_and_for_no_flux():
+    native, resolution = prism().values()
+    lam = np.exp(PRISM_REST)
+    flat = np.ones((1, len(lam)), np.float32)
+
+    def rows(rest, z, **prism):
+        return sf.template_rows(rest.astype(np.float32), PRISM_REST, [z], **prism)[0, 0]
+
+    np.testing.assert_allclose(rows(flat, 0.35, native=native, resolution=resolution), 1.0, rtol=1e-6)
+    gap = np.where((lam > 7000.0) & (lam < 7030.0), np.nan, flat)  # at 9450-9490 Å observed
+    blurred, points = rows(gap, 0.35, native=native, resolution=resolution), rows(gap, 0.35)
+    nan = np.flatnonzero(np.isnan(blurred))
+    assert np.searchsorted(sf.ROW_EDGES, 9470.0) - 1 in nan and np.all(np.diff(nan) == 1)
+    assert set(np.flatnonzero(np.isnan(points))) < set(nan)  # the blur reaches further than the points
+    far = (sf.ROW_EDGES[1:] < 9450.0 - 300) | (sf.ROW_EDGES[:-1] > 9490.0 + 300)
+    np.testing.assert_allclose(blurred[far], 1.0, rtol=1e-6)
+    blue = rows(flat, 1.6, native=native, resolution=resolution)  # 3000 Å is 7800 Å observed
+    nan = np.flatnonzero(np.isnan(blue))
+    assert nan.tolist() == list(range(len(nan))) and 1 <= len(nan) < 5
+    np.testing.assert_allclose(blue[len(nan) :], 1.0, rtol=1e-6)
+    short = np.where(lam < 8000.0, flat, np.nan)
+    assert np.isnan(rows(short, 0.0, native=native, resolution=resolution)).all()  # under 40% of the bins
+    red = rows(short, 0.9, native=native, resolution=resolution)  # to 15,200 Å observed
+    assert np.isfinite(red[sf.ROW_EDGES[1:] < 14800.0]).all() and np.isnan(red[sf.ROW_EDGES[:-1] > 15200.0]).all()
+    assert np.isnan(rows(0 * flat, 0.35, native=native, resolution=resolution)).all()  # no flux in any bin
+    assert (rows(0 * flat, 0.35) == 0).all()
+    half = rows(np.where(lam < 7000.0, 0.0, flat), 0.35, native=native, resolution=resolution)
+    assert np.isfinite(half).all() and half[0] == 0 and half[-1] > 0
+
+
+def test_a_library_with_the_prisms_pixels_and_resolution_is_read_as_the_prism_sees_it(inputs, model):
+    templates, *others = inputs
+    seen = sf.JointFit(templates | prism(), *others, dtype=torch.float64)
+    cell, key = 10, 0
+    entries = np.flatnonzero(templates["cls"] * 10**6 + templates["template"] == seen.keys[key])
+    rows = sf.template_rows(templates["rest"][entries], REST_GRID, [GRID[cell]], **prism())[0]
+    mu = seen.light_curve_template(cell, key)[:, templates["bin"][entries]].T
+    np.testing.assert_allclose(mu / rows, mu[0, 0] / rows[0, 0], rtol=1e-6)
+    assert not np.allclose(mu, model.light_curve_template(cell, key)[:, templates["bin"][entries]].T, rtol=1e-3)
+
+
 def test_unknown_devices_and_64_bit_floats_on_a_macs_gpu_are_refused(inputs, monkeypatch):
     for unknown in ("meta", "gpu", 3.5):
         with pytest.raises(ValueError, match="'cpu', 'cuda' or 'mps', or one with an index such as 'cuda:1'"):
@@ -164,7 +288,7 @@ def test_the_tables_are_32_bit_and_everything_handed_on_64_bit(model32, transien
     assert model32._mu.dtype == torch.float32 and model32._cov.dtype == torch.uint8
     for part in (result32.log_ratio, result32.centring, result32.peak_phase, result32.evidence):
         assert part.dtype == np.float64 and part.shape == (2, CLASSES, len(GRID))
-    prepared = model32.prepare(*transient, peak_prior=60003.0)
+    prepared = model32.prepare(*transient, peak_prior=(60003.0, 3.0))
     key = int(result32.template[0, TRUE_CLASS, TRUE_CELL])
     for out in (
         model32.key_scans(prepared, [TRUE_CELL]),
@@ -473,19 +597,17 @@ def test_the_peak_date_prior_weighs_the_dates_tried_at_each_redshift_and_key_sca
     + [(60000.0, 3.0, wrong) for wrong in (-0.1, 1.0, np.nan)],
 )
 def test_a_peak_date_prior_that_is_not_a_date_and_an_error_above_zero_is_refused(model, transient, bad):
-    with pytest.raises(ValueError, match="peak-date prior|peak date is wrong"):
+    with pytest.raises(ValueError, match="peak-date prior|peak date is wrong|peak_mjd_error .--peak-date's DAYS."):
         model.prepare(*transient, peak_prior=bad)
 
 
-def test_a_peak_date_alone_takes_the_default_error(model, transient):
-    alone = model.prepare(*transient, peak_prior=60003.0)
-    assert (
-        alone.peak_prior[1]
-        == sf.PEAK_PRIOR_ERROR
-        == model.prepare(*transient, peak_prior=(60003.0, None)).peak_prior[1]
-    )
-    assert alone.peak_prior[0] == 60003.0 - transient[0][alone.anchor]
-    assert alone.peak_prior[2] == sf.PEAK_PRIOR_WRONG == 0.05
+def test_a_peak_date_needs_its_error_and_takes_the_default_chance_it_is_wrong(model, transient):
+    for alone in (60003.0, (60003.0,), (60003.0, None), (60003.0, None, 0.1)):
+        with pytest.raises(ValueError, match="needs its error. Give the peak date's error"):
+            model.prepare(*transient, peak_prior=alone)
+    given = model.prepare(*transient, peak_prior=(60003.0, 3.0))
+    assert given.peak_prior[0] == 60003.0 - transient[0][given.anchor] and given.peak_prior[1] == 3.0
+    assert given.peak_prior[2] == sf.PEAK_PRIOR_WRONG == 0.05
 
 
 def test_a_peak_date_prior_that_cannot_be_wrong_is_the_normalised_gaussian_and_a_chance_sets_a_floor(model, transient):
@@ -517,7 +639,52 @@ def test_noise_scales_read_the_scatter_over_the_errors_at_a_template_and_date(mo
         assert np.isnan(scales[-1]) and np.nanmedian(scales) == pytest.approx(true, rel=0.15)
 
 
-@pytest.mark.parametrize("bad", ["61950", True, (60003.0, "3"), (60003.0, 3.0, False)])
+@pytest.mark.parametrize("bad", [("61950", 3.0), (True, 3.0), (60003.0, "3"), (60003.0, 3.0, False)])
 def test_a_peak_date_prior_must_be_numbers(model, transient, bad):
     with pytest.raises(ValueError, match="peak-date prior"):
         model.prepare(*transient, peak_prior=bad)
+
+
+@pytest.fixture(scope="module")
+def short(inputs):
+    """The library with class 1's templates only from -10 to +20 days, the spectra at their other phases left out."""
+    templates, *rest = inputs
+    keep = (templates["cls"] != 1) | ((templates["bin"] >= 1) & (templates["bin"] <= 4))
+    cut = {key: value[keep] if key in ("cls", "template", "bin", "rest") else value for key, value in templates.items()}
+    return (cut, *rest)
+
+
+def test_with_no_class_without_an_edge_or_only_classes_covering_every_phase_nothing_changes(
+    inputs, short, model, transient, result
+):
+    assert model.no_edge == () and model._use_mask is None and model._uses.all()
+    covering = sf.JointFit(*inputs, dtype=torch.float64, no_edge=[0, 1, 2])  # all phases, or no templates
+    assert covering._use_mask is None
+    for a, b in zip(covering.fit(*transient), result):
+        np.testing.assert_array_equal(a, b)
+    plain, listed = (sf.JointFit(*short, dtype=torch.float64, no_edge=no_edge) for no_edge in ((), [0, 2]))
+    assert plain._use_mask is None and listed._use_mask is None
+    for a, b in zip(plain.fit(*transient), listed.fit(*transient)):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_a_class_without_an_edge_counts_a_spectrum_only_at_its_templates_own_phases(short, transient):
+    """One spectrum, so each trial date puts it at that rest phase: class 1's templates cover -10 to +20 days."""
+    plain, listed = (sf.JointFit(*short, dtype=torch.float64, no_edge=no_edge) for no_edge in ((), [1]))
+    assert not listed._uses[:, listed.key_classes == 1][[0, 5, 6, 7]].any() and listed._uses[[1, 2, 3, 4]].all()
+    mjd, flux, error = (part[1:2] for part in transient)
+    prepared = plain.prepare(mjd, flux, error)
+    cells = np.array([5, TRUE_CELL, 20])
+    edge, own = plain.key_scans(prepared, cells), listed.key_scans(prepared, cells)
+    ones = listed.key_classes == 1
+    np.testing.assert_array_equal(own[0], edge[0])  # A reads only the templates' own phases either way
+    np.testing.assert_array_equal(own[1][..., ~ones], edge[1][..., ~ones])  # the other class keeps its edges
+    inside = (sf.TRIAL_PHASES >= -10) & (sf.TRIAL_PHASES <= 20)
+    beyond = ((sf.TRIAL_PHASES >= -24) & (sf.TRIAL_PHASES <= -20)) | (sf.TRIAL_PHASES >= 40)
+    np.testing.assert_array_equal(own[1][:, inside][..., ones], edge[1][:, inside][..., ones])
+    assert (own[1][:, beyond][..., ones] == 0).all()  # beyond its phases the spectrum counts for nothing
+    assert (edge[1][:, beyond][..., ones] != 0).all()  # where the edge spectrum stands in for it
+    key = int(np.flatnonzero(ones)[0])
+    template, extended = listed.light_curve_template(TRUE_CELL, key), plain.light_curve_template(TRUE_CELL, key)
+    assert not template[:, [0, 5, 6, 7]].any() and np.array_equal(template[:, 1:5], extended[:, 1:5])
+    assert np.array_equal(extended[:, 5], extended[:, 4]) and np.array_equal(extended[:, 0], extended[:, 1])

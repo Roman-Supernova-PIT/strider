@@ -11,6 +11,7 @@ import os
 import platform
 import signal
 import sys
+import textwrap
 import time
 from dataclasses import replace
 from concurrent.futures.process import BrokenProcessPool
@@ -24,6 +25,7 @@ from .runs import checked_job
 from .io import (
     EXAMPLE,
     FLUX_DENSITIES,
+    PEAK_ERROR_NEEDED,
     WAVELENGTH_UNITS,
     RedshiftCurvesFile,
     ResultsFile,
@@ -40,18 +42,6 @@ EXPECTED = files("strider") / "data" / "example_expected.json"
 TOLERANCE = 1e-4
 PEAK_TOLERANCE = 5e-3  # days: the joint spectral fit runs in 32-bit floats, whose sums differ a little between machines
 HOST_ERROR = 0.001  # a host redshift's error when --host-z gives none, as for a spectroscopic redshift
-# removed options, each refused with what replaced it
-REMOVED = {
-    "--batch": "transients are classified one at a time; --workers runs several at once",
-    "--full-scan": "there is one peak-date search",
-    "--error-scale": "the joint spectral fit scales each spectrum's errors itself",
-    "--light-curve-errors": "the joint spectral fit scales each spectrum's errors itself",
-    "--classes": "use --class, which takes one class or several",
-    "--class-prior": "use --class to choose classes; in Python, class_prior= sets how common each class is",
-    "--host-redshift-outlier": "use --host-z-wrong",
-    "--evidence-maps": "use --probability-maps",
-    "--save-every": "results are saved as the run goes, every 100 transients or 5 minutes",
-}
 
 
 def classify(args):
@@ -123,19 +113,25 @@ def classify(args):
     if len(set(chosen)) < len(chosen):
         raise ValueError("give -o, --probability-maps and --redshift-curves different files")
     if args.probability_maps is not None:
-        needs("h5py", "writing probability maps needs h5py: pip install h5py")
+        needs("h5py", "writing probability maps needs the io extras: pip install '.[io]'")
     if args.redshift_curves is not None:
-        needs("qp", "writing redshift curves needs qp: pip install qp-prob")
+        needs("qp", "writing redshift curves needs the io extras: pip install '.[io]'")
+    columns = args.columns  # --peak-date replaces every transient's own, which is then not read
+    if peak[0] is not None:
+        columns = (columns or {}) | dict.fromkeys(("peak_mjd", "peak_mjd_error"))
     if source.suffix.lower() == ".parquet":
-        found = iter_spectra(source, args.columns, args.wavelength_unit, args.flux_density)
+        found = iter_spectra(source, columns, args.wavelength_unit, args.flux_density)
         first = next(found, None)
         if first is None:
             raise ValueError(f"{source} has no spectra")
-        if isinstance(first[1], str):  # the table shares its columns and units: stop before the model loads
+        if isinstance(first[1], str) and PEAK_ERROR_NEEDED not in first[1]:  # wrong columns or units: stop now
             raise ValueError(f"{source}: the first transient, {first[0]}, cannot be read: {first[1]}")
         objects = itertools.chain([first], found)
     else:
-        objects = {source.stem: read_transient(source, args.columns, args.wavelength_unit, args.flux_density)}
+        try:
+            objects = {source.stem: read_transient(source, columns, args.wavelength_unit, args.flux_density)}
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
     if args.host_z_wrong is not None and host is None and not has_host(source, objects, args):
         raise ValueError("--host-z-wrong is the chance that a host redshift is wrong; give one with --host-z")
     if args.resume and output is not None and output.exists():  # a requeued job whose run is done
@@ -241,7 +237,7 @@ def classify(args):
     style = terminal.Style(sys.stdout)
     cross = style(style.glyph(terminal.CROSS, "x"), terminal.LOW)
     failed = [key for key, result in results.items() if isinstance(result, str)]
-    used = {"memory_mb": display.memory, "device": args.device} if live else {}
+    used = {"memory_mb": display.memory} if live else {}
     if output is None:
         total, failures = len(results), len(failed)
         if live:
@@ -276,13 +272,13 @@ def classify(args):
             if isinstance(found, str) and not isinstance(given[key], str):  # the choice left it no spectra: save all
                 found = given[key]
             save_transient(args.save_transient, key, found, result, record)
-        print(f"Saved in {args.save_transient}; strider rerun {args.save_transient} classifies them again")
+        print(f"Saved in {args.save_transient}; zip a transient's folder to attach it to an issue")
     if folder is not None and output.exists():  # the run's record, beside its results, even if all failed
         from .runs import read_record
 
         (folder / in_folder("run", ".json", job)).write_text(json.dumps(read_record(output), indent=1) + "\n")
     if total and failures == total:
-        sys.exit("strider: no object could be classified; the reasons are above")
+        sys.exit("strider: no transient could be classified; the reasons are above")
     if args.plot is not None and output is not None:  # else each report gives its figure
         print("Figures saved in " + ("this folder" if Path(args.plot) == Path(".") else f"{Path(args.plot)}/"))
     if args.accumulate and output is not None and output.exists():
@@ -368,15 +364,17 @@ def host_redshift(text):
 
 
 def peak_mjd(text):
-    """``MJD`` or ``MJD,DAYS`` as a peak date and its 1σ error in observer-frame days, 3 if left out."""
+    """``MJD,DAYS`` as a peak date and its 1σ error in observer-frame days."""
+    from .model import JD_START
+
     try:
         values = [float(part) for part in text.split(",")]
     except ValueError:
         values = []
-    if len(values) not in (1, 2) or not all(np.isfinite(values)) or (len(values) == 2 and values[1] <= 0):
-        raise ValueError(f"--peak-date takes MJD or MJD,DAYS, such as 61942 or 61942,5, not {text!r}")
-    from .model import JD_START
-    from .spectral_fit import PEAK_PRIOR_ERROR
+    if len(values) == 1 and np.isfinite(values[0]):
+        raise ValueError(f"--peak-date {text} has no error; give MJD,DAYS. {PEAK_ERROR_NEEDED}")
+    if len(values) != 2 or not all(np.isfinite(values)) or values[1] <= 0:
+        raise ValueError(f"--peak-date takes MJD,DAYS, such as 61942,5, not {text!r}")
 
     if values[0] >= JD_START:
         raise ValueError(
@@ -384,7 +382,7 @@ def peak_mjd(text):
             f"{values[0] - 2400000.5:.15g}"
         )
 
-    return values[0], values[1] if len(values) == 2 else PEAK_PRIOR_ERROR
+    return values[0], values[1]
 
 
 def with_host(objects, redshift, error):
@@ -627,20 +625,19 @@ def plain(found):
             f"{name}{' (default)' if model['default'] else ''} {'cached' if model['cached'] else 'not downloaded'}"
             for name, model in found["models"].items()
         )
-        return "\n".join(
-            [
-                f"STRIDER {found['strider']}, Python {found['python']}, {found['platform']}",
-                f"{found['processors']} processors, {found['memory_gib']} GiB of memory",
-                f"Packages: {packages}",
-                f"Models in {found['model_cache']}: {models or 'none released'}",
-            ]
-        )
-    settings = found["settings"]
+        lines = [
+            f"STRIDER {found['strider']}, Python {found['python']}, {found['platform']}",
+            f"{found['processors']} processors, {found['memory_gib']} GiB of memory",
+            f"Packages: {packages}",
+            f"Models in {found['model_cache']}: {models or 'none released'}",
+        ]
+        return "\n".join(part for line in lines for part in fitted(line, found["model_cache"]))
+    settings, path = found["settings"], found["input"]["path"]
+    model = f"{registry.name_of(settings['model'])} ({settings['fingerprint'][:12]})"  # by the name it loads by
     lines = [
-        f"{found['status'].capitalize()} run of {settings['model']} ({settings['fingerprint'][:12]}) by STRIDER "
-        f"{settings['strider_version']}, started {found['started']}"
-        + (f", finished {found['finished']}" if found.get("finished") else ""),
-        f"Input: {found['input']['path'] or 'given in Python'}"
+        f"{found['status'].capitalize()} run of {model} by STRIDER {settings['strider_version']}, started "
+        f"{found['started']}" + (f", finished {found['finished']}" if found.get("finished") else ""),
+        f"Input: {path or 'given in Python'}"
         + (f" (sha256 {found['input']['sha256'][:12]})" if found["input"]["sha256"] else "")
         + (f", job {found['job'][0]}/{found['job'][1]}" if found.get("job") else ""),
     ]
@@ -648,16 +645,41 @@ def plain(found):
         lines.append(f"Saved so far: {found['saved']} transients")
     if found.get("summary"):
         lines += summary_lines(found["summary"])
-    return "\n".join(lines)
+    return "\n".join(part for line in lines for part in fitted(line, path))
+
+
+def fitted(line, whole=None):
+    """A line within 80 columns, broken at spaces with the rest indented, and ``whole``, such as a path, never
+    broken."""
+    kept = line if not whole else line.replace(whole, whole.replace(" ", "\0"))
+    parts = textwrap.wrap(kept, 80, subsequent_indent="  ", break_long_words=False, break_on_hyphens=False)
+    return [part.replace("\0", " ") for part in parts]
 
 
 def summary_lines(done):
-    """A run's summary (`strider.runs.summary`) as lines of text."""
+    """A run's summary (`strider.runs.summary`) as lines of text: the transients by status, the likely SN Ia, the
+    transients by class and by warning or note, each most first, then the time and memory they took."""
+    from .io import STATUS_WORDS, WARNING_WORDS, _name
     from .terminal import duration, memory
 
+    def most_first(counts, text):
+        return ", ".join(text(name, count) for name, count in sorted(counts.items(), key=lambda item: -item[1]))
+
     seconds, per_spectrum = done["seconds_per_object"], done.get("seconds_per_spectrum", {}).get("median")
-    statuses = ", ".join(f"{name} {count}" for name, count in done["status"].items())
-    lines = [f"Transients: {done['objects']} ({statuses})"]
+    objects = done["objects"]
+    statuses = most_first(done["status"], lambda name, count: f"{count} {STATUS_WORDS.get(name, name)}")
+    lines = [f"Transients: {objects} ({statuses})"]
+    classified = objects - done["status"].get("failed", 0)
+    if "p_ia_at_least_0.9" in done and classified:
+        likely = done["p_ia_at_least_0.9"]
+        lines.append(
+            f"SN Ia with a probability of 90% or more: {likely} of {classified} classified ({likely / classified:.0%})"
+        )
+    if done.get("top_class"):
+        lines.append("Most likely class: " + most_first(done["top_class"], lambda name, n: f"{_name(name)} {n}"))
+    if done["warning_codes"]:
+        words = most_first(done["warning_codes"], lambda code, n: f"{WARNING_WORDS.get(code, code)} {n}")
+        lines.append(f"Warnings and notes: {words}")
     if seconds["median"] is not None:
         hours = done["cpu_seconds"] / 3600
         times = [
@@ -673,8 +695,6 @@ def summary_lines(done):
             f"Memory: at most {memory(done['largest_memory_mb'])} in one process"
             + ("" if gpu is None else f" (GPU: {memory(gpu)})")
         )
-    if done["warning_codes"]:
-        lines.append("Warnings: " + ", ".join(f"{code} {n}" for code, n in done["warning_codes"].items()))
     return lines
 
 
@@ -688,16 +708,24 @@ def rerun(args):
         )
     if not folders:
         raise ValueError(f"no saved transient in {', '.join(args.folders)}; its folder holds record.json")
-    model, changed = None if args.model is None else load(args.model), 0
+    model, changed, failed = None if args.model is None else load(args.model), 0, 0
     for folder in folders:
-        differences, machine = again(folder, model)
+        name = folder.name
+        try:
+            name = json.loads((folder / "result.json").read_text())["object_id"]
+            differences, machine = again(folder, model)
+        except (ValueError, OSError) as error:  # this one: the others carry on
+            failed += 1
+            print(f"{name}: could not be rerun: {error}")
+            continue
         changed += bool(differences)
-        name = json.loads((folder / "result.json").read_text())["object_id"]
         print(f"{name}: {'differs' if differences else 'the same'}")
         for line in differences + (machine if differences else []):
             print(f"  {line}")
-    if changed:
-        sys.exit(f"strider: {changed} of {len(folders)} saved transients differ")
+    problems = [f"{changed} of {len(folders)} saved transients differ"] if changed else []
+    problems += [f"{failed} of {len(folders)} could not be rerun"] if failed else []
+    if problems:
+        sys.exit(f"strider: {'; '.join(problems)}")
 
 
 def merge(args):
@@ -737,7 +765,7 @@ def models(args):
     print(f"Model cache: {registry.model_dir()}")
     for name in registry.MODELS:
         default = " (default)" if name == registry.DEFAULT_MODEL else ""
-        status = "cached" if registry.cached(name) else "not downloaded"
+        status = "cached" if registry.cached(name) else f"not downloaded ({registry.MODELS[name]['size'] / 1e6:.0f} MB)"
         print(f"{name}{default}  {status}")
 
 
@@ -763,7 +791,7 @@ def example_results(results):
 
 def check_example(model):
     """Classify the bundled example and compare it with the results stored for ``model``. Returns the differences
-    (None if none are stored) and the seconds per object."""
+    (None if none are stored) and the seconds per transient."""
     objects = read_spectra(EXAMPLE)
     model.classify_many(dict(list(objects.items())[:1]))  # a warm-up, so that the timing is of the steady state
     start = time.perf_counter()
@@ -811,7 +839,8 @@ def check(args):
     model = load(args.model, args.device)
     problems, seconds = check_example(model)
     where = terminal.DEVICES[args.device]
-    print(f"{model.name} ({model.fingerprint[:12]}) on {where}: {seconds:.2f} s per object on the bundled example")
+    name = registry.name_of(model.name)
+    print(f"{name} ({model.fingerprint[:12]}) on {where}: {seconds:.2f} s per transient on the bundled example")
     if problems is None:
         print("No expected results are stored for this model, so only the timing is checked.")
         return
@@ -844,10 +873,10 @@ def downloading(error):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="strider", description="Classify transients from their Roman prism spectra.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{classify,merge,info,models,check}")
     model_help = (
-        f"a released model's name (default {registry.DEFAULT_MODEL}), {registry.TEST_MODEL} for the bundled test "
-        "model, or a model package's path"
+        f"a released model's name (default {registry.DEFAULT_MODEL}), a model file's path, or "
+        f"{registry.TEST_MODEL}: a small built-in model for checking a setup offline; its results mean nothing"
     )
 
     sub = commands.add_parser(
@@ -883,8 +912,8 @@ def main(argv=None):
         action="extend",
         type=lambda text: [name for name in (part.strip() for part in text.split(",")) if name],
         metavar="CLASS,...",
-        help="allow only these classes, such as Ia or Ia,91bg,Iax; give one class for its redshift, peak date and "
-        "other outputs",
+        help="allow only these classes, such as Ia or Ia,91bg,Iax; with one class, the redshift, peak date and phases "
+        "are that class's",
     )
     known.add_argument("--zmin", type=float, help="the lowest redshift allowed")
     known.add_argument("--zmax", type=float, help="the highest redshift allowed")
@@ -902,16 +931,17 @@ def main(argv=None):
     known.add_argument(
         "--peak-date",
         dest="peak_mjd",
-        metavar="MJD[,DAYS]",
-        help="a known peak date and its error in observer-frame days (3 if left out); for SN Ia, the B-band maximum "
-        "(SALT3 t0), not the peak in a Roman band. For a table, it applies to every transient",
+        metavar="MJD,DAYS",
+        help="a known peak date and its 1σ error in observer-frame days: about 3 for a SALT3 t0 of a known SN Ia, 1-3 "
+        "weeks from photometry of an unknown transient. For SN Ia, the B-band maximum (SALT3 t0), not the peak in a "
+        "Roman band. For a table, it applies to every transient",
     )
     chosen = sub.add_argument_group("which spectra and transients")
     chosen.add_argument("--max-spectra", type=int, metavar="N", help="use only the first N usable spectra by date")
     chosen.add_argument(
         "--drop-spectra",
         metavar="N,...",
-        help="leave out these spectra, numbered from 1 as in the report",
+        help="leave out these spectra, numbered from 1 in the input's order",
     )
     chosen.add_argument("--start", type=float, metavar="MJD", help="use only spectra taken from this date on")
     chosen.add_argument("--end", type=float, metavar="MJD", help="use only spectra taken up to this date")
@@ -936,7 +966,8 @@ def main(argv=None):
     get.add_argument(
         "--report",
         action="store_true",
-        help="print the full reports: the summary, the derived outputs and each spectrum's phase",
+        help="print the full reports: the summary, then the fit, the phases, the three scores, similar supernovae "
+        "and the class probabilities; with --accumulate, the result spectrum by spectrum",
     )
     get.add_argument(
         "--plot",
@@ -948,29 +979,29 @@ def main(argv=None):
     get.add_argument(
         "--accumulate",
         action="store_true",
-        help="also classify with the first 1, 2, ... spectra, to show how the result built up; shown in each "
-        "summary and figure and, with -o, written to a file. Takes about N times as long for N spectra",
+        help="also classify with the first 1, 2, ... spectra, to show the result spectrum by spectrum; shown in "
+        "each summary and figure and, with -o, written to a file. Takes about N times as long for N spectra",
     )
     get.add_argument(
         "--probability-maps",
         nargs="?",
         const="",
         metavar="FILE",
-        help="write each transient's scores for every class and redshift (before priors) and its redshift "
-        "posterior to an HDF5 file, in the -o folder if no FILE; needs h5py",
+        help="write each transient's combined score for every class and redshift, before how common each class is, "
+        "and its redshift probabilities to an HDF5 file, in the -o folder if no FILE; needs the io extras",
     )
     get.add_argument(
         "--redshift-curves",
         nargs="?",
         const="",
         metavar="FILE",
-        help="write the redshift posteriors in qp format, for LSST and DESC tools, in the -o folder if no FILE; "
-        "needs qp",
+        help="write the redshift probabilities in the qp format that LSST DESC tools read, in the -o folder if no "
+        "FILE; needs the io extras",
     )
     get.add_argument(
         "--save-transient",
         metavar="FOLDER",
-        help="with --only: save each transient's input, settings and result in its own folder, for strider rerun",
+        help="with --only: save each transient's spectra, settings and result in its own folder, to attach to an issue",
     )
     run = sub.add_argument_group("running")
     run.add_argument("--model", help=model_help)
@@ -986,7 +1017,8 @@ def main(argv=None):
         type=int,
         default=1,
         metavar="N",
-        help="classify N transients at once, each on one CPU core; with GPUs, use one run per GPU instead",
+        help="classify N transients at once, each on one CPU core (each worker needs about 7 GB of memory); with "
+        "GPUs, use one run per GPU instead",
     )
     run.add_argument(
         "--job",
@@ -996,7 +1028,8 @@ def main(argv=None):
     run.add_argument(
         "--resume",
         action="store_true",
-        help="continue a stopped .parquet run, or start it if nothing was saved",
+        help="continue a stopped .parquet run with the same input, model and settings, or start it if nothing was "
+        "saved; not with --probability-maps or --redshift-curves",
     )
     run.add_argument("--verbose", action="store_true", help="log each transient's outcome, time and memory on stderr")
     sub.set_defaults(func=classify)
@@ -1015,14 +1048,13 @@ def main(argv=None):
 
     sub = commands.add_parser(
         "rerun",
-        help="classify saved transients again and compare",
         description="Classify transients saved with --save-transient again, with the same model and settings, and "
         "say whether each result is the same.",
     )
     sub.add_argument("folders", nargs="+", help="the saved transients' folders, or folders of them")
     sub.add_argument(
         "--model",
-        help=f"a released model's name, {registry.TEST_MODEL}, or a model package's path; by default the saved "
+        help=f"a released model's name, {registry.TEST_MODEL}, or a model file's path; by default the saved "
         "run's model",
     )
     sub.set_defaults(func=rerun)
@@ -1040,7 +1072,7 @@ def main(argv=None):
     sub.set_defaults(func=info)
 
     sub = commands.add_parser("models", help="list the released models", description="List the released models.")
-    sub.add_argument("--card", metavar="MODEL", help="print a model's card, given its name or package path")
+    sub.add_argument("--card", metavar="MODEL", help="print a model's card, given its name or file path")
     sub.set_defaults(func=models)
 
     sub = commands.add_parser(
@@ -1049,16 +1081,12 @@ def main(argv=None):
         description="Check the install and a model: print the versions, time the bundled example and compare its "
         "results with the expected ones.",
     )
-    sub.add_argument("--model", help=model_help)
+    sub.add_argument("--model", help="the model, as for classify")
     sub.add_argument(
         "--device", type=device, default="cpu", metavar="DEVICE", help="cpu (the default), cuda or mps, as for classify"
     )
     sub.set_defaults(func=check)
 
-    for option in sys.argv[1:] if argv is None else argv:
-        name = option.split("=", 1)[0]
-        if name in REMOVED:
-            parser.error(f"{name} was removed: {REMOVED[name]}")
     args = parser.parse_args(argv)
     try:
         args.func(args)
@@ -1071,7 +1099,7 @@ def main(argv=None):
         raise
     except BrokenProcessPool:
         sys.exit(
-            "strider: a worker process stopped, most likely out of memory (about 4-5 GB each, up to 9 GB for over "
+            "strider: a worker process stopped, most likely out of memory (about 7 GB each, up to 10 GB for over "
             "100 spectra); use fewer --workers, then --resume"
         )
     except (ImportError, ValueError, OSError) as error:

@@ -89,7 +89,7 @@ def test_a_resume_needs_the_same_job_settings_and_input(model, objects, tmp_path
             model.classify_many(objects, output, resume=True, **({"source": source} | changed))
     first, transient = next(iter(objects.items()))
     changed = objects | {first: Transient(transient.spectra[1:])}
-    with pytest.raises(ValueError, match=f"object {first} differs from the one the stopped run saved"):
+    with pytest.raises(ValueError, match=f"transient {first} differs from the one the stopped run saved"):
         model.classify_many(changed, output, resume=True, source=source)
     fewer = {key: value for key, value in objects.items() if key != first}
     with pytest.raises(ValueError, match="holds results for 1 objects that are not in this input"):
@@ -98,6 +98,53 @@ def test_a_resume_needs_the_same_job_settings_and_input(model, objects, tmp_path
         model.classify_many({}, output, resume=True, source=source)  # the attempt above saved the other two
     model.classify_many(objects, output, resume=True, source=source)  # after all that, the right input still resumes
     assert pq.read_table(output).column("object_id").to_pylist() == list(objects)
+
+
+def test_a_resume_and_a_merge_need_the_same_results_columns(model, objects, tmp_path, monkeypatch):
+    from strider import runs
+
+    source = {"path": "spectra.parquet", "sha256": "ab" * 32}
+    output = tmp_path / "out.parquet"
+    stopped_after(model, monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        model.classify_many(objects, output, chunk=1, source=source)
+    monkeypatch.undo()
+    saved = output.with_name(output.name + ".parts") / "_record.json"
+    record = json.loads(saved.read_text())
+    assert record["results_columns"] == runs._columns_code(results_schema(model).names)
+    saved.write_text(json.dumps(record | {"results_columns": "0" * 16}))  # started by a STRIDER with other columns
+    message = "this run was started by a STRIDER whose results have other columns: start a new output"
+    with pytest.raises(ValueError, match=message):
+        model.classify_many(objects, output, resume=True, source=source)
+    saved.write_text(json.dumps({key: value for key, value in record.items() if key != "results_columns"}))
+    model.classify_many(objects, output, resume=True, source=source)  # a record from before: not known, so allowed
+    assert pq.read_table(output).column("object_id").to_pylist() == list(objects)
+
+    for k in (0, 1):
+        model.classify_many(objects, tmp_path / f"job{k}.parquet", job=(k, 2), source=source)
+    jobs = [tmp_path / f"job{k}.parquet" for k in (0, 1)]
+    table, record = pq.read_table(jobs[1]), read_record(jobs[1])
+    earlier = {key: value for key, value in record.items() if key != "results_columns"}
+    pq.write_table(runs._with_record(table, earlier), tmp_path / "earlier.parquet")  # no code: allowed
+    assert merge([jobs[0], tmp_path / "earlier.parquet"], tmp_path / "all.parquet")["status"] == "complete"
+    other = record | {"results_columns": "0" * 16}
+    pq.write_table(runs._with_record(table, other), tmp_path / "other.parquet")
+    renamed = table.rename_columns(
+        ["best_match_class" if name == "closest_match_class" else name for name in table.column_names]
+    )
+    pq.write_table(runs._with_record(renamed, earlier), tmp_path / "renamed.parquet")  # no code, other columns
+    for found in ("other", "renamed"):
+        with pytest.raises(ValueError, match="was written by a STRIDER whose results have other columns"):
+            merge([jobs[0], tmp_path / f"{found}.parquet"], tmp_path / "mixed.parquet")
+    assert not (tmp_path / "mixed.parquet").exists() and not (tmp_path / "mixed.parquet.parts").exists()
+
+    def broken(*args):
+        raise OSError("the disk is full (faked)")
+
+    monkeypatch.setattr(runs, "_durable_replace", broken)
+    with pytest.raises(OSError, match="the disk is full"):
+        merge(jobs, tmp_path / "failed.parquet")
+    assert sorted(path.name for path in tmp_path.glob("failed*")) == []  # no half-written file left
 
 
 def test_two_runs_cannot_write_one_output_at_once(model, tmp_path):
@@ -169,8 +216,9 @@ def test_a_finished_run_sums_up_what_it_holds_and_says_how_it_goes(model, object
     messages = [record.getMessage() for record in caplog.records]
     assert messages[0] == "classifying on 1 worker"
     assert messages[-2].startswith("3 classified, 1 failed, after ") and messages[-1] == "finished"  # the counts once
-    assert any(message.startswith("sn_ia: ok in ") and "peak memory" in message for message in messages)
-    assert "bad: failed" in messages and any(message.startswith("1 classified, 0 failed") for message in messages)
+    assert any(message.startswith("sn_ia: classified in ") and "peak memory" in message for message in messages)
+    assert "bad: not classified" in messages
+    assert any(message.startswith("1 classified, 0 failed") for message in messages)
     record = read_record(tmp_path / "out.parquet")
     found = record["summary"]
     assert found["objects"] == 4 and found["status"] == {"failed": 1, "ok": 3}

@@ -16,7 +16,7 @@ authors:
   - family-names: Anumba
     given-names: K.
     orcid: "https://orcid.org/0000-0001-8791-7273"
-version: "0.4.0"
+version: "0.5.0"
 repository-code: "https://github.com/Roman-Supernova-PIT/strider"
 url: "https://github.com/Roman-Supernova-PIT/strider"
 license: BSD-3-Clause

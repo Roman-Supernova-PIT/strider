@@ -16,6 +16,8 @@ import strider  # noqa: E402
 from strider.io import (  # noqa: E402
     FLAGS,
     INDENT,
+    SCHEMA_VERSION,
+    SECOND_REDSHIFT,
     LABEL,
     VALUE,
     WIDTH,
@@ -33,121 +35,98 @@ from strider.tests.report_cases import CASES, Model, result  # noqa: E402
 from strider.tests.synthetic_package import ARCHIVE  # noqa: E402
 
 CSV = files("strider") / "data" / "example.csv"
-SPECTRUM_ROW = re.compile(r"  \d+ +\d+\.\d\d +[-+]\d+\.\d")
-# each case's full report as it should read: a "…" row stands for the spectrum rows left out here, and a line
-# "(not compared)" for a line the case does not fix
+# each case's full report as it should read; a line "(not compared)" stands for a line the case does not fix
 REPORTS = {
     "sn_ia": """
 sn_ia
   Class          SN Ia           >99%
+  Group          SN Ia           >99%
   Redshift       1.265 (+0.006, -0.007)
   Peak date      MJD 62828.7 (+3.6, -3.9 days)
-  Confidence     High            next best Iax
-  Data           16 spectra      over 95 days, S/N 4.1 per 100 A
+  Confidence     High            SN Ia ahead of the runner-up, Iax
+                                 (spectra only)
+  Data           16 spectra      over 95 days observed, S/N 4.1 per 100 A
 
 Report: SN Ia at z 1.26
-  Peak date      MJD 62828.7 (+3.6, -3.9 days)
-  Stretch        1.08 (+/- 0.75)
-  Colour         -0.012 (+/- 0.036)
-  Match quality  (not compared)
+  Fit            Good            fits as well as simulated SN Ia of similar S/N
+  Phases         -18.4 to +23.5  rest-frame days from the peak, each +1.7, -1.6
+  Scores         Network         Shape           Light curve
+                 SN Ia           SN Ia           SN Ia
 
-  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)
-  1         62787.02        -18.4
-  2         62797.61        -13.7
-  3         62802.73        -11.5
-  4         62807.12         -9.5
-  5         62812.90         -7.0
-…      (6 more spectra)
-  12        62860.65        +14.1
-  13        62865.92        +16.5
-  14        62871.59        +19.0
-  15        62877.23        +21.5
-  16        62881.89        +23.5
-  Each phase is uncertain by (+1.7, -1.6) days, from the peak date.
+  Class probabilities
+  SN Ia   ##############################  >99%
+  IIL                                      <1%
+  Ib                                       <1%
+  others <1%
 """,
     "dusty": """
 dusty
   Class          IIL             >99%
+  Group          SN II           >99%
   Redshift       0.686 (+0.005, -0.004)
   Peak date      MJD 62186.7 (+3.5, -3.4 days)
-  Confidence     High            next best IIn
-  Data           20 spectra      over 141 days, S/N 5.3 per 100 A
-  Notes          dusty: E(B-V) 0.29 (+/- 0.12)
+  Confidence     High            IIL ahead of the runner-up, IIn (spectra only)
+  Data           20 spectra      over 141 days observed, S/N 5.3 per 100 A
 
 Report: IIL at z 0.69
-  Peak date      MJD 62186.7 (+3.5, -3.4 days)
-  Host dust      E(B-V) 0.29 (+/- 0.12)  dusty: P(> 0.1) 95%
-  Match quality  (not compared)
+  Fit            (not compared)
+  Phases         -1.0 to +82.4   rest-frame days from the peak, each +2.0, -2.1
+  Scores         Network         Shape           Light curve
+                 IIL             IIL             IIP
 
-  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)
-  1         62185.05         -1.0
-  2         62190.87         +2.5
-  3         62196.57         +5.8
-  4         62206.70        +11.8
-  5         62212.41        +15.2
-…      (10 more spectra)
-  16        62291.00        +61.8
-  17        62296.01        +64.8
-  18        62301.58        +68.1
-  19        62306.42        +71.0
-  20        62325.68        +82.4
-  Each phase is uncertain by (+2.0, -2.1) days, from the peak date.
+  Class probabilities
+  IIL   ##############################  >99%
+  IIP                                    <1%
+  Ic                                     <1%
+  others <1%
 """,
     "clean": """
 clean
   Class          IIL             97%, IIn 3%
+  Group          SN II           >99%
   Redshift       1.173 (+0.014, -0.011)
   Peak date      MJD 62766.8 (+/- 5.2 days)
-  Confidence     Medium          next best IIn
-  Data           17 spectra      over 120 days, S/N 5.3 per 100 A
+  Confidence     Medium          IIL ahead of the runner-up, IIn (spectra only)
+  Data           17 spectra      over 120 days observed, S/N 5.3 per 100 A
 
 Report: IIL at z 1.17
-  Peak date      MJD 62766.8 (+/- 5.2 days)
-  Host dust      E(B-V) < 0.13   most probable: no dust
-  Closest known  SN 2013by, SN 2007od, SN 2014G
-  Match quality  (not compared)
+  Fit            (not compared)
+  Phases         +0.6 to +55.8   rest-frame days from the peak, each +/- 2.4
+  Scores         Network         Shape           Light curve
+                 IIL             IIn             IIL
+  Similar to     SN 2013by, SN 2007od, SN 2014G
 
-  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)
-  1         62768.02         +0.6
-  2         62775.94         +4.2
-  3         62781.46         +6.8
-  4         62786.96         +9.3
-  5         62792.95        +12.0
-…      (7 more spectra)
-  13        62860.59        +43.2
-  14        62865.89        +45.6
-  15        62877.20        +50.9
-  16        62881.85        +53.0
-  17        62887.87        +55.8
-  Each phase is uncertain by (+/- 2.4) days, from the peak date.
+  Class probabilities
+  IIL   #############################    97%
+  IIn   #                                 3%
+  IIP                                    <1%
+  others <1%
 """,
     "ambiguous": """
 ambiguous
   Class          IIP             66%, IIL 22%, IIb 5%
+  Group          SN II           88%
   Redshift       1.000 (+0.097, -0.052)
   Peak date      MJD 62020.5 (+43.0, -27.8 days)
-  Confidence     Low             best match IIL, next best IIP
-  Data           62 spectra      over 324 days, S/N 0.8 per 100 A
+  Confidence     Low             IIL ahead of the runner-up, IIP (spectra only)
+                                 most likely overall: IIP
+                                 IIP classified reliably only from
+                                 S/N 2 per 100 A in simulations
+  Data           62 spectra      over 324 days observed, S/N 0.8 per 100 A
   Notes          peak date unreliable: it may lie outside the dates tried
 
 Report: IIP at z 1.00
-  Peak date      MJD 62020.5 (+43.0, -27.8 days)
-  Host dust      not measured    S/N per 100 A below 1
-  Match quality  not assessed    S/N per 100 A below 4
+  Fit            Not assessed    S/N per 100 A below 4
+  Phases         +59.3 to +221.1  rest-frame days from the peak,
+                                  each +13.9, -21.5
+  Scores         Network         Shape           Light curve
+                 IIP             IIL             IIL
 
-  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)
-  1         62139.36         +59.3
-  2         62143.75         +61.5
-  3         62147.92         +63.6
-  4         62154.88         +67.1
-  5         62158.54         +68.9
-…      (52 more spectra)
-  58        62434.15        +206.5
-  59        62438.93        +208.9
-  60        62443.52        +211.2
-  61        62452.89        +215.9
-  62        62463.38        +221.1
-  Each phase is uncertain by (+13.9, -21.5) days, from the peak date.
+  Class probabilities
+  IIP   ####################             66%
+  IIL   #######                          22%
+  IIb   ##                                5%
+  Ib    #                                 3%
 """,
 }
 
@@ -294,21 +273,16 @@ def test_smdc_files_one_per_spectrum(tmp_path):
 
 
 def reads_as(found, expected):
-    """Check a report against ``expected`` line for line: a row ``…`` stands for that many spectrum rows, and a line
-    marked ``(not compared)`` for any line with its label."""
-    found, k = found.splitlines(), 0
-    for line in expected.strip("\n").splitlines():
-        if line.startswith("…"):
-            skipped = int(line.split("(")[1].split()[0])
-            assert all(SPECTRUM_ROW.fullmatch(row) for row in found[k : k + skipped]), found[k : k + skipped]
-            k += skipped
-        elif line.endswith("(not compared)"):
-            assert found[k].startswith(line[: INDENT + LABEL]), (found[k], line)
-            k += 1
+    """Check a report against ``expected`` line for line: a line marked ``(not compared)`` stands for any line with
+    its label."""
+    found = found.splitlines()
+    lines = expected.strip("\n").splitlines()
+    assert len(found) == len(lines), found
+    for got, line in zip(found, lines):
+        if line.endswith("(not compared)"):
+            assert got.startswith(line[: INDENT + LABEL]), (got, line)
         else:
-            assert found[k] == line
-            k += 1
-    assert k == len(found)
+            assert got == line
 
 
 def labels(text):
@@ -322,49 +296,50 @@ def test_each_case_s_report_reads_as_it_should(name):
     assert one.report(name).startswith(one.summary(name) + "\n\nReport: ")
     assert str(one) == one.summary() and one.summary().startswith("STRIDER result\n")
     assert one.report(name).isascii() and all(len(line) <= WIDTH for line in one.report(name).splitlines())
-    assert (
-        labels(one.summary())
-        == ["Class", "Redshift", "Peak date", "Confidence", "Data", "Notes"][
-            : 6 if name in ("dusty", "ambiguous") else 5
-        ]
-    )
+    assert [label for label in labels(one.summary()) if label] == [
+        "Class",
+        "Group",
+        "Redshift",
+        "Peak date",
+        "Confidence",
+        "Data",
+        "Notes",
+    ][: 7 if name == "ambiguous" else 6]
     assert "68%" not in one.report(name)
 
 
-def test_every_line_stays_within_79_characters_in_plain_ascii():
+def test_every_line_stays_within_80_characters_in_plain_ascii():
     long = "Ia-but-with-a-name-far-too-long-for-any-report"
     one = result(
         "ambiguous",
         class_probabilities={long: 0.4, "IIP-like-and-long-as-well": 0.35, "IIb": 0.25},
-        best_match=(long, 1.0),
-        next_best_class="IIP-like-and-long-as-well",
-        group="stripped-envelope",
+        closest_match=(long, 1.0),
+        runner_up_class="IIP-like-and-long-as-well",
         group_confidence="high",
         class_confidence="medium",
         warnings=[
             "second redshift near z 2.10",
-            "shape and light curve disagree",
+            "shape and light-curve scores disagree",
             "z below the IIL training range (z ≥ 0.65)",
         ],
         derived_class=long,
         closest_templates=[("SN 2013by", 0.6), ("a template with a very long name indeed, from somewhere", 0.3)],
         trained_classes=["Ia", "Iax", "KN"],
         flags={flag: True for flag in FLAGS},
-        ebv=0.3,
-        ebv_err_high=0.1,
-        ebv_err_low=0.1,
-        p_dusty=0.996,
-        ebv_status="measured",
         derived_failures={"closest templates": "ValueError: no template"},
+        match_quality="poor",
+        match_quality_p=0.012,
+        match_quality_part="light curve",
+        match_quality_group="Stripped-envelope",
     )
     text = one.report("x" * 120)
-    assert all(len(line) <= WIDTH for line in text.splitlines()) and text.isascii()
-    assert text.splitlines()[0] == "x" * 76 + "..."
+    assert all(len(line) <= WIDTH == 80 for line in text.splitlines()) and text.isascii()
+    assert text.splitlines()[0] == "x" * 77 + "..."
     summary = one.summary()
     for warning in one.warnings[:2]:
         assert f"{' ' * (INDENT + LABEL + VALUE)}{warning}" in summary.splitlines()
     assert "z below the IIL training range (z >= 0.65)" in summary
-    assert "  Group          High            stripped-envelope as a whole" in summary.splitlines()
+    assert f"  Group          {long}  40%" in summary.splitlines()  # a class in no group is a group of its own
     notes = [
         line[INDENT + LABEL :]
         for line in summary.splitlines()[
@@ -376,29 +351,27 @@ def test_every_line_stays_within_79_characters_in_plain_ascii():
         "time-series network failed",
         "not measured after an error: closest templates",
     ]
-    assert notes[-3:] == [
-        "dusty: E(B-V) 0.30 (+/- 0.10)",
-        "only SN Ia, Iax, KN trained here; P(Ia) is against these alone",
+    assert notes[-2:] == [
+        "only SN Ia, Iax, KN trained here; P(Ia) compares these only",
         "host redshift overruled by the spectra",
     ]
-    assert "  Host dust      E(B-V) 0.30 (+/- 0.10)  dusty: P(> 0.1) >99%" in text.splitlines()
 
 
 def test_one_class_allowed_has_no_next_best_and_no_gap(tmp_path):
     one = result(
         "sn_ia",
-        next_best_class=None,
+        runner_up_class=None,
         confidence_gap=np.nan,
         group_confidence_gap=np.inf,
         class_confidence="not assessed",
     )
-    assert one.summary().splitlines()[4] == "  Confidence     Not assessed    only class allowed"
+    assert one.summary().splitlines()[5] == "  Confidence     Not assessed    only class allowed"
     found = json.loads(json.dumps(one.to_dict(), allow_nan=False))
     assert (
-        found["next_best_class"] is None and found["confidence_gap"] is None and found["group_confidence_gap"] is None
+        found["runner_up_class"] is None and found["confidence_gap"] is None and found["group_confidence_gap"] is None
     )
     row = results_table({"one": one}, Model()).to_pylist()[0]
-    assert row["next_best_class"] is None and row["confidence_gap"] is None and row["group_confidence_gap"] is None
+    assert row["runner_up_class"] is None and row["confidence_gap"] is None and row["group_confidence_gap"] is None
 
 
 def test_where_few_classes_are_trained_the_confidence_line_says_so_and_the_table_keeps_it():
@@ -411,22 +384,23 @@ def test_where_few_classes_are_trained_the_confidence_line_says_so_and_the_table
         warning_codes=["few_classes_trained"],
     )
     line = "  Confidence     Not assessed    few classes trained at this redshift"
-    assert few.summary().splitlines()[4] == line and few.report().splitlines()[4] == line
-    note = "  Notes          only SN Ia, Iax, KN trained here; P(Ia) is against these alone"
+    assert few.summary().splitlines()[5] == line and few.report().splitlines()[5] == line
+    assert few.summary().splitlines()[2] == "  Group          SN Ia           >99%"
+    note = "  Notes          only SN Ia, Iax, KN trained here; P(Ia) compares these only"
     assert few.summary().splitlines()[-1] == note
     found = json.loads(json.dumps(few.to_dict(), allow_nan=False))
     assert found["class_confidence"] == found["group_confidence"] == "not assessed"
     assert found["flags"]["few_classes_trained"] and found["warning_codes"] == ["few_classes_trained"]
     row = results_table({"few": few}, Model()).to_pylist()[0]
     assert row["class_confidence"] == row["group_confidence"] == "not assessed" and row["few_classes_trained"]
-    few.next_best_class = None  # nothing to compare comes first
-    assert few.summary().splitlines()[4] == "  Confidence     Not assessed    only class allowed"
+    few.runner_up_class = None  # nothing to compare comes first
+    assert few.summary().splitlines()[5] == "  Confidence     Not assessed    only class allowed"
 
 
 def test_the_peak_date_reads_as_a_spread_either_side():
     def peak(up, down):
         found = result("sn_ia", peak_mjd=60000.0, peak_mjd_err_high=up, peak_mjd_err_low=down)
-        return found.summary().splitlines()[3][INDENT + LABEL :]
+        return found.summary().splitlines()[4][INDENT + LABEL :]
 
     assert peak(3.94, 3.86) == "MJD 60000.0 (+/- 3.9 days)"  # the sides round alike
     assert peak(3.9, 3.8) == "MJD 60000.0 (+3.9, -3.8 days)"
@@ -434,41 +408,36 @@ def test_the_peak_date_reads_as_a_spread_either_side():
     assert peak(43.0, 28.0) == "MJD 60000.0 (+43.0, -28.0 days)"  # a tenth of a day, as the phases
     assert peak(1.0, 1.0) == "MJD 60000.0 (+/- 1.0 days)"
     assert peak(5.0, -0.3) == "MJD 60000.0 (+5.0, -0.0 days)"  # a negative error shows as 0
-    x1 = result("sn_ia", sn_ia_x1=0.78, sn_ia_x1_err_high=0.42, sn_ia_x1_err_low=0.41).report().splitlines()
-    assert "  Stretch        0.78 (+0.42, -0.41)" in x1  # two figures, at most two decimals for x1
 
 
 def test_rounding_error_on_one_side_sets_no_decimals_and_zero_has_no_sign():
     from strider.io import _uncertain
 
-    assert _uncertain(-0.29999994, 0.017, 6e-8) == ("−0.300", "(+0.017, −0.000)")  # a colour at the edge of its range
+    assert _uncertain(-0.29999994, 0.017, 6e-8) == ("−0.300", "(+0.017, −0.000)")  # a value at the edge of its range
     assert _uncertain(0.5, 1e-10, 2e-11) == ("0.500", "(± 0.000)")
     assert _uncertain(1.0, 0.0006, 0.2) == ("1.0000", "(+0.0006, −0.2000)")  # one figure, so at most one more decimal
     assert _uncertain(1.0, 0.00004, 0.2) == ("1.00", "(+0.00, −0.20)")
     assert _uncertain(-0.001, 0.02, 0.03, most=2) == ("0.00", "(+0.02, −0.03)")
     assert _uncertain(-0.04, 2.0, 3.0, most=1, signed=True)[0] == "+0.0"
-    colour = result("sn_ia", sn_ia_c=-0.29999994, sn_ia_c_err_high=0.017, sn_ia_c_err_low=6e-8).report()
-    assert "  Colour         -0.300 (+0.017, -0.000)" in colour.splitlines()
 
 
-def test_without_a_measured_s_n_the_data_line_gives_none_and_nothing_is_assessed():
-    one = result(
-        "ambiguous", snr_per_100A=np.nan, match_quality="not assessed: no S/N", ebv_status="not measured: no S/N"
-    )
-    assert one.summary().splitlines()[5] == "  Data           62 spectra      over 324 days"
+def test_without_a_measured_s_n_the_data_line_says_so_and_nothing_is_assessed():
+    one = result("ambiguous", snr_per_100A=np.nan, match_quality="not assessed: no S/N")
+    assert "  Data           62 spectra      over 324 days observed, S/N not measured" in one.summary().splitlines()
     assert one.to_dict()["snr_per_100A"] is None
     report = one.report().splitlines()
-    assert "  Match quality  not assessed    no S/N per 100 A" in report
-    assert "  Host dust      not measured    no S/N per 100 A" in report
-    data = lambda **changes: result("sn_ia", **changes).summary().splitlines()[5]  # noqa: E731
+    assert "  Fit            Not assessed    no S/N per 100 A" in report
+    data = lambda **changes: result("sn_ia", **changes).summary().splitlines()[7]  # noqa: E731
     assert data(snr_per_100A=-0.4).endswith("S/N 0.0 per 100 A")
     assert data(spectra_used=[3], spectrum_mjd=[60000.0], phase=[1.0], phase_err_high=[0.5], phase_err_low=[0.5]) == (
         "  Data           1 spectrum      S/N 4.1 per 100 A"
     )
-    assert data(spectra_used=[0, 1], days_observed=1.2).endswith("2 spectra       over 1 day, S/N 4.1 per 100 A")
+    assert data(spectra_used=[0, 1], days_observed=1.2).endswith(
+        "2 spectra       over 1 day observed, S/N 4.1 per 100 A"
+    )
     assert data(spectra_used=[0, 1], days_observed=0.1).endswith("on one night, S/N 4.1 per 100 A")
     chosen = {"start": 62800.0, "end": None, "spectra_given": 20}
-    assert data(selection=chosen).endswith("16 of 20 observed spectra  over 95 days, S/N 4.1 per 100 A")
+    assert data(selection=chosen) == "  Data           16 of 20 observed spectra  over 95 days observed,"
 
 
 def test_no_probability_reads_as_0_or_100_percent():
@@ -476,22 +445,8 @@ def test_no_probability_reads_as_0_or_100_percent():
     assert found == ["<1%", "<1%", "<1%", "1%", "50%", "99%", ">99%", ">99%"]
 
 
-def test_dust_is_an_upper_limit_where_its_posterior_peaks_at_none():
-    clean = result("clean")
-    assert "  Host dust      E(B-V) < 0.13   most probable: no dust" in clean.report().splitlines()
-    dusty = result("clean", flags=clean.flags | {"dusty": True}, p_dusty=0.91)
-    assert dusty.summary().splitlines()[-1] == "  Notes          dusty: E(B-V) 0.06 (+0.08, -0.04)"
-    lines = dusty.report().splitlines()
-    first = lines.index("  Host dust      E(B-V) < 0.13   most probable: no dust")
-    assert lines[first + 1] == " " * (INDENT + LABEL + VALUE) + "dusty: P(> 0.1) 91%"
-    low = result("clean", ebv_status="not measured: S/N below 1").report().splitlines()
-    assert "  Host dust      not measured    S/N per 100 A below 1" in low  # it applies, but could not be measured
-    for status, name in (("not measured: class", "SLSN"), ("not measured: SN Ia", "Ia")):
-        assert "Host dust" not in result("clean", ebv_status=status, derived_class=name).report()  # not for the class
-
-
 def test_without_the_joint_fit_there_is_no_peak_date_and_no_derived_output(tmp_path):
-    one = result("sn_ia")
+    one = result("sn_ia", shape_class=None, light_curve_class=None)
     for name in (
         "derived_class",
         "derived_redshift",
@@ -501,54 +456,89 @@ def test_without_the_joint_fit_there_is_no_peak_date_and_no_derived_output(tmp_p
         "phase",
         "phase_err_high",
         "phase_err_low",
-        "sn_ia_x1",
-        "sn_ia_x1_err_high",
-        "sn_ia_x1_err_low",
-        "sn_ia_c",
-        "sn_ia_c_err_high",
-        "sn_ia_c_err_low",
     ):
         setattr(one, name, None)
     one.flags = one.flags | {"fit_failed": True}
-    one.fit_failure, one.sn_ia_status = "ValueError: no row is usable", "not measured: joint fit failed"
+    one.fit_failure = "ValueError: no row is usable"
     lines = one.report().splitlines()
-    assert lines[3] == "  Peak date      not measured    joint fit failed"
-    assert lines[6] == "  Notes          joint fit failed"
-    assert lines[8:11] == ["Report: no derived outputs, the joint fit failed", "", "  Spectrum  Observed (MJD)"]
-    assert lines[11] == "  1         62787.02" and len(lines) == 11 + 16
+    assert lines[4] == "  Peak date      not measured    joint fit failed"
+    assert lines[8] == "  Notes          joint fit failed"
+    assert lines[10:13] == [
+        "Report: the joint spectral fit failed, so no fit or phases",
+        "  Scores         Network         Shape           Light curve",
+        "                 SN Ia           not used        not used",
+    ]
+    assert lines[14] == "  Class probabilities"
     assert one.status == "time_series_only" and result("sn_ia", flags={"time_series_failed": True}).status == "fit_only"
     row = results_table({"one": one}, Model()).to_pylist()[0]
     assert row["status"] == "time_series_only" and row["peak_mjd"] is None and row["phase"] is None
     assert row["fit_failure"] == "ValueError: no row is usable" and row["fit_failed"] is True
+    assert (row["network_class"], row["shape_class"], row["light_curve_class"]) == ("Ia", None, None)
 
 
-def test_the_group_shows_only_when_clearer_and_the_warnings_sit_under_the_confidence():
-    def rows(group, level="medium", warnings=()):
-        found = result(
-            "clean",
-            group="hydrogen-rich SN II",
-            group_confidence=group,
-            class_confidence=level,
-            warnings=list(warnings),
+def test_the_group_line_gives_the_most_likely_group_and_the_warnings_sit_under_the_confidence():
+    def rows(**changes):
+        return result("clean", **changes).summary().splitlines()[1:-1]
+
+    clean = result("clean")
+    assert list(clean.group_probabilities) == ["SN Ia", "Peculiar Ia", "SN II", "Stripped-envelope", "Rare"]
+    by_class = clean.class_probabilities
+    assert clean.group_probabilities["SN II"] == by_class["IIP"] + by_class["IIL"] + by_class["IIn"]
+    assert clean.group == "SN II" and clean.group_probability == max(clean.group_probabilities.values())
+    assert rows()[:2] == [
+        "  Class          IIL             97%, IIn 3%",
+        "  Group          SN II           >99%",  # the group confidence is in the results only
+    ]
+    assert rows(group_confidence=None)[1] == "  Group          SN II           >99%"
+    stripped = {"Ib": 0.9, "Ic": 0.1}  # a name too long for the value column is shortened
+    assert rows(class_probabilities=stripped)[1] == "  Group          Stripped        >99%"
+    mixed = {"Ia": 0.45, "Iax": 0.1, "IIL": 0.3, "IIb": 0.15}  # the closest match, IIL, of another group than SN Ia
+    assert rows(class_probabilities=mixed, group_confidence="low")[:2] == [
+        "  Class          SN Ia           45%, IIL 30%, IIb 15%",
+        "  Group          SN Ia           45%",
+    ]
+    assert rows(warnings=["shape and light-curve scores disagree"])[4:6] == [
+        "  Confidence     Medium          IIL ahead of the runner-up, IIn (spectra only)",
+        "                                 shape and light-curve scores disagree",
+    ]
+
+
+def test_the_confidence_names_the_closest_match_and_the_runner_up_and_any_other_top_class():
+    def confidence(**changes):
+        lines = result("clean", **changes).summary().splitlines()
+        first = next(n for n, line in enumerate(lines) if line.startswith("  Confidence"))
+        return [line.rstrip() for line in lines[first : first + 2]]
+
+    for level in ("high", "medium", "low"):  # the level is the value; the text is the same
+        assert confidence(class_confidence=level)[0] == (
+            f"  Confidence     {level.capitalize():<16}IIL ahead of the runner-up, IIn (spectra only)"
         )
-        return found.summary().splitlines()[4:-1]
+    assert confidence(closest_match=("IIn", 1.17), runner_up_class="IIL") == [
+        "  Confidence     Medium          IIn ahead of the runner-up, IIL (spectra only)",
+        "                                 most likely overall: IIL",
+    ]
+    assert confidence(closest_match=("Ia", 1.17), runner_up_class="IIL")[0].endswith(
+        "SN Ia ahead of the runner-up, IIL"
+    )
+    assert confidence(class_confidence="not assessed", runner_up_class=None)[0].endswith("only class allowed")
+    assert "Data" in confidence()[1]  # no note when the closest match is the top class
 
-    assert rows("high") == [
-        "  Confidence     Medium          next best IIn",
-        "  Group          High            hydrogen-rich SN II as a whole",
-    ]
-    assert rows("medium") == rows("low") == rows(None) == ["  Confidence     Medium          next best IIn"]
-    assert rows("medium", "low")[1] == "  Group          Medium          hydrogen-rich SN II as a whole"
-    assert rows("high", warnings=["second redshift near z 2.10"]) == [
-        "  Confidence     Medium          next best IIn",
-        "                                 second redshift near z 2.10",
-        "  Group          High            hydrogen-rich SN II as a whole",
-    ]
+
+def test_a_second_redshift_peak_is_on_the_redshift_line_and_not_repeated_as_a_warning():
+    warning = SECOND_REDSHIFT.format(redshift=2.1, probability=0.24)
+    two = result("clean", redshift_peaks=[(1.173, 0.7), (2.1, 0.24)], warnings=[warning])
+    lines = two.summary().splitlines()
+    assert lines[3] == "  Redshift       1.173 (+0.014, -0.011), second peak 2.10 (24%)"
+    assert warning not in two.summary() and two.warnings == [warning]  # still a warning in the results
+    fancy = [line for line in two._summary_rows() if line.label == "Redshift"][0].value
+    assert fancy == "1.173 (+0.014, −0.011), second peak 2.10 (24%)"
+    small = result("clean", redshift_peaks=[(1.173, 0.92), (2.1, 0.08)], warnings=[])
+    assert small.summary().splitlines()[3] == "  Redshift       1.173 (+0.014, -0.011)"
 
 
 def test_with_one_class_allowed_no_other_class_is_named_second():
     only = {name: float(name == "Ia") for name in result("sn_ia").class_probabilities}
-    one = result("sn_ia", class_probabilities=only, next_best_class=None, confidence_gap=np.nan)
+    one = result("sn_ia", class_probabilities=only, runner_up_class=None, confidence_gap=np.nan)
     assert one.second_class is None and one.second_probability is None
     assert one.to_dict()["second_class"] is None
     assert one.summary().splitlines()[1] == "  Class          SN Ia           >99%"
@@ -557,17 +547,34 @@ def test_with_one_class_allowed_no_other_class_is_named_second():
     assert result("clean").second_class == "IIn"
 
 
-def test_a_spectrum_without_a_phase_shows_a_dash_and_numpy_scalars_write_as_numbers(tmp_path):
+def test_the_phases_are_one_row_from_the_first_to_the_last():
+    def phases(**changes):
+        found = result("sn_ia", **changes).report().splitlines()
+        return next(line for line in found if line.startswith(("  Phase ", "  Phases")))
+
+    assert phases() == "  Phases         -18.4 to +23.5  rest-frame days from the peak, each +1.7, -1.6"
+    one = {"spectra_used": [3], "spectrum_mjd": [62800.0], "phase": [3.24], "phase_err_high": [0.7]}
+    assert (
+        phases(**one, phase_err_low=[0.6])
+        == "  Phase          +3.2            rest-frame days from the peak, +0.7, -0.6"
+    )
+    assert phases(**one, phase_err_low=[0.7]).endswith("rest-frame days from the peak, +/- 0.7")
+    assert result("sn_ia", phase=[3.24] * 16, phase_err_high=[0.7] * 16, phase_err_low=[0.7] * 16).phase == [3.24] * 16
+    fancy = [row for row in result("sn_ia")._details()[1] if row.label == "Phases"][0]
+    assert (fancy.value, fancy.context) == ("−18.4 to +23.5", "rest-frame days from the peak, each +1.7, −1.6")
+    assert not any(line.startswith("  Phase") for line in result("sn_ia", phase=None).report().splitlines())
+
+
+def test_a_spectrum_without_a_phase_is_left_out_and_numpy_scalars_write_as_numbers(tmp_path):
     import pyarrow.csv
 
     from strider.io import _json_safe
 
     one = result("sn_ia")
     one.phase, one.phase_err_high = [np.nan, *one.phase[1:]], [np.nan, *one.phase_err_high[1:]]
-    rows = one.report().splitlines()
-    first = rows.index("  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)") + 1
-    assert rows[first] == "  1         62787.02            -" and rows[first + 1] == "  2         62797.61        -13.7"
-    assert rows[first + 16] == "  Each phase is uncertain by (+1.7, -1.6) days, from the peak date."
+    assert (
+        "  Phases         -13.7 to +23.5  rest-frame days from the peak, each +1.7, -1.6" in one.report().splitlines()
+    )
     assert "nan" not in one.report().lower()
     write_results({"one": one}, tmp_path / "results.csv", Model())
     text = (tmp_path / "results.csv").read_text()
@@ -579,65 +586,135 @@ def test_a_spectrum_without_a_phase_shows_a_dash_and_numpy_scalars_write_as_numb
     assert result("sn_ia", snr_per_100A=np.array(4.1)).to_dict()["snr_per_100A"] == 4.1
 
 
-def test_the_spectrum_table_numbers_each_spectrum_by_its_place_in_the_input():
-    chosen = {"start": 62780.0, "end": None, "spectra_given": 20}
-    rows = result("sn_ia", spectra_used=list(range(4, 20)), selection=chosen).report().splitlines()
-    first = rows.index("  Spectrum  Observed (MJD)  Phase (rest-frame days from the peak)") + 1
-    assert rows[first] == "  5         62787.02        -18.4"
-    assert rows[first + 15] == "  20        62881.89        +23.5"
-
-
 def test_warnings_and_notes_read_plainly():
-    from strider.io import NOTE_ORDER, PEAK_NOTES, TRAINING_RANGE_WARNING
+    from strider.io import NOTE_ORDER, PEAK_NOTES, TRAINING_RANGE_WARNING, UNRELIABLE_WARNING, WORKING_SNR_WARNING
 
     assert TRAINING_RANGE_WARNING.format(name="IIL", start=0.648830235) == "z below the IIL training range (z ≥ 0.65)"
+    assert (
+        WORKING_SNR_WARNING.format(name="Iax", snr=3.0)
+        == "Iax classified reliably only from S/N 3 per 100 Å in simulations"
+    )
+    assert (
+        UNRELIABLE_WARNING.format(name="SLSN")
+        == "SLSN: no S/N at which it was shown to be classified reliably in simulations"
+    )
     texts = {  # most serious first
         "fit_failed": "joint fit failed",
         "time_series_failed": "time-series network failed",
         "derived_failed": "not measured after an error: peak date",
         "errors_mismatch": "the stated errors do not match the scatter in the spectra",
         "low_coverage": "the spectra cover too little of the prism's range",
-        "poor_match": "poor match to the best template",
+        "poor_match": "poor fit to the best template",
         "peak_unreliable": "peak date unreliable: very bright, S/N 150 or more per 100 A",
-        "dusty": "dusty: E(B-V) 0.29 (+/- 0.12)",
         "few_classes_trained": "no class trained here",
         "host_redshift_overruled": "host redshift overruled by the spectra",
     }
     assert tuple(texts) == NOTE_ORDER and set(NOTE_ORDER) == set(FLAGS) - {"several_redshift_peaks"}
-    dusty = result(
+    one = result(
         "dusty",
         trained_classes=[],
         peak_unreliable_reason="very bright",
         derived_failures={"peak date": "ValueError: no date"},
     )
     for flag, text in texts.items():
-        dusty.flags = {name: name == flag for name in FLAGS}
-        assert dusty.summary().splitlines()[6:] == [f"  Notes          {text}"], flag
-    dusty.flags = {name: True for name in FLAGS}
-    assert [line[INDENT + LABEL :] for line in dusty.summary().splitlines()[6:]] == list(texts.values())
+        one.flags = {name: name == flag for name in FLAGS}
+        assert one.summary().splitlines()[7:] == [f"  Notes          {text}"], flag
+    one.flags = {name: True for name in FLAGS}
+    assert [line[INDENT + LABEL :] for line in one.summary().splitlines()[7:]] == list(texts.values())
     assert "Notes" not in str(result("sn_ia")) and PEAK_NOTES["outside the dates tried"] in str(result("ambiguous"))
 
 
-def test_match_quality_and_closest_templates_in_the_report():
+RARE = {"match_quality": "poor", "match_quality_p": 1e-5, "match_quality_part": "spectra", "match_quality_group": "all"}
+
+
+def test_the_fit_and_closest_templates_in_the_report():
     def report(**changes):
         found = result("clean", **changes).report().splitlines()
-        return {line[INDENT : INDENT + LABEL].strip(): line[INDENT + LABEL :] for line in found if line[:2] == "  "}
+        rows = {line[INDENT : INDENT + LABEL].strip(): line[INDENT + LABEL :] for line in found if line[:2] == "  "}
+        return rows
 
-    assert report(match_quality="good", match_quality_p=0.43)["Match quality"] == "good"
-    poor = report(match_quality="poor", match_quality_p=0.012, match_quality_part="light curve")["Match quality"]
-    assert poor == "poor            light curve, p 0.012"
-    rare = report(match_quality="poor", match_quality_p=1e-5, match_quality_part="spectra")["Match quality"]
-    assert rare == "poor            spectra, p < 0.001"
-    assert report(match_quality="not assessed: S/N below 4")["Match quality"] == "not assessed    S/N per 100 A below 4"
-    assert "Match quality" not in report(match_quality="not assessed: class", derived_class="SLSN")
-    assert report()["Closest known"] == "SN 2013by, SN 2007od, SN 2014G"  # names only: the weights are in the files
+    good = report(match_quality="good", match_quality_p=0.43, match_quality_group="SN II")["Fit"]
+    assert good == "Good            fits as well as simulated SN II of similar S/N"
+    poor = result(
+        "clean",
+        match_quality="poor",
+        match_quality_p=0.012,
+        match_quality_part="light curve",
+        match_quality_group="Stripped-envelope",
+    )
+    lines = poor.report().splitlines()
+    first = lines.index("  Fit            Poor            fits worse than 95% of simulated")
+    assert lines[first + 1 : first + 3] == [
+        "                                 stripped-envelope supernovae of similar S/N",
+        "                                 (p 0.012, light curve)",
+    ]
+    rare = report(**RARE)
+    assert rare["Fit"] == "Poor            fits worse than 95% of simulated transients of"
+    assert "(p < 0.001, spectra)" in result("clean", **RARE).report()
+    peculiar = report(match_quality="good", match_quality_p=0.5, match_quality_group="Peculiar Ia")["Fit"]
+    assert peculiar.endswith("simulated peculiar SN Ia of")  # and "similar S/N" on the next line
+    assert report(match_quality="not assessed: S/N below 4")["Fit"] == "Not assessed    S/N per 100 A below 4"
+    assert report(match_quality="not assessed: no reference")["Fit"] == "Not assessed    no reference"
+    assert "Fit" not in report(match_quality="not assessed: class", derived_class="SLSN")
+    assert "Peak date" in report() and list(report()).count("Peak date") == 1  # in the summary only
+    assert report()["Similar to"] == "SN 2013by, SN 2007od, SN 2014G"  # names only: the weights are in files
     unnamed = [("SN 2013by", 0.6), ("IIP template 0", 0.3), ("SN 2014G", 0.1)]
-    assert report(closest_templates=unnamed)["Closest known"] == "SN 2013by, SN 2014G"  # real supernovae only
-    assert "Closest known" not in report(closest_templates=[("IIP template 0", 1.0)])
-    assert "Closest known" not in report(closest_templates=[])
-    ia = report(derived_class="Ia", sn_ia_status="not measured: S/N below 1")
-    assert ia["Stretch/colour"] == "not measured    S/N per 100 A below 1" and "Closest known" not in ia
-    assert "Stretch/colour" not in report() and "Stretch" not in report()  # not SN Ia: left out
+    assert report(closest_templates=unnamed)["Similar to"] == "SN 2013by, SN 2014G"  # real supernovae only
+    assert "Similar to" not in report(closest_templates=[("IIP template 0", 1.0)])
+    assert "Similar to" not in report(closest_templates=[])
+    assert "Similar to" not in report(derived_class="Ia")  # its templates are SALT3 models, not supernovae
+
+
+def test_the_scores_name_the_class_each_prefers_or_not_used():
+    def scores(**changes):
+        lines = result("sn_ia", **changes).report().splitlines()
+        first = lines.index("  Scores         Network         Shape           Light curve")
+        return lines[first + 1]
+
+    assert scores() == "                 SN Ia           SN Ia           SN Ia"
+    assert scores(network_class="IIP", shape_class="IIL", light_curve_class="IIP") == (
+        "                 IIP             IIL             IIP"
+    )
+    assert (
+        scores(light_curve_class=None) == "                 SN Ia           SN Ia           no score"
+    )  # ran, scored none
+    failed = result("sn_ia").flags | {"fit_failed": True}
+    assert scores(shape_class=None, light_curve_class=None, flags=failed) == (
+        "                 SN Ia           not used        not used"
+    )
+    assert scores()[INDENT + LABEL + VALUE :].startswith("SN Ia")  # in the context column, as Fit's
+    gone = result("sn_ia", network_class=None, shape_class=None, light_curve_class=None).report()
+    assert "Scores" not in gone  # a result that does not give them
+    row = results_table({"one": result("dusty")}, Model()).to_pylist()[0]
+    assert (row["network_class"], row["shape_class"], row["light_curve_class"]) == ("IIL", "IIL", "IIP")
+
+
+def test_the_class_probabilities_are_bars_with_at_least_three_classes():
+    def bars(probabilities):
+        lines = result("clean", class_probabilities=probabilities).report().splitlines()
+        return lines[lines.index("  Class probabilities") + 1 :]
+
+    many = {"IIP": 0.4, "IIL": 0.3, "IIn": 0.15, "Ib": 0.1, "Ic": 0.04, "Ia": 0.006, "Iax": 0.004}
+    assert bars(many) == [
+        "  IIP   ############                     40%",
+        "  IIL   #########                        30%",
+        "  IIn   ####                             15%",
+        "  Ib    ###                              10%",
+        "  Ic    #                                 4%",
+        "  others <1%",
+    ]
+    one = {"Ia": 0.996, "Ib": 0.003, "IIb": 0.001}
+    assert bars(one) == [
+        "  SN Ia   ##############################  >99%",
+        "  Ib                                       <1%",
+        "  IIb                                      <1%",
+    ]
+    assert bars({"Ia": 0.999, "Ib": 0.0006, "IIb": 0.0003, "IIP": 0.0001})[-1] == "  others <1%"
+    fancy = result("clean", class_probabilities=one)._probability_lines(plain=False)
+    assert fancy[2:4] == [
+        "  SN Ia   ██████████████████████████████  >99%",
+        "  Ib      ▏                                <1%",
+    ]
 
 
 def test_select_keeps_the_spectra_taken_between_two_dates_and_says_so():
@@ -721,7 +798,7 @@ def test_select_keeps_earlier_choices_and_refuses_what_is_not_a_choice():
     for wrong in ({"best": 2.0}, {"best": True}, {"drop": [True]}, {"drop": [1.0]}, {"start": "61900"}):
         with pytest.raises(TypeError):
             select(transient, **wrong)
-    with pytest.raises(ValueError, match="drop takes spectrum numbers counting from 1, as the report numbers them"):
+    with pytest.raises(ValueError, match="drop takes spectrum numbers counting from 1 in the input's order"):
         select(transient, drop=[0, 2])
     for wrong in ({"start": float("nan")}, {"end": np.inf}):
         with pytest.raises(ValueError, match="must be a finite MJD"):
@@ -768,14 +845,18 @@ def test_results_read_back_as_a_table_in_every_format(ending, tmp_path):
         assert rows.loc["sn_ia", "phase"][0] is None and rows.loc["dusty", "class_probabilities"]["IIL"] > 0.99
         return
     assert rows.loc["clean", "closest_templates"] == ["SN 2013by", "SN 2007od", "SN 2014G"]
-    assert rows.loc["ambiguous", "warning_codes"] == ["peak_unreliable"] and rows.loc["sn_ia", "warnings"] == []
+    assert rows.loc["ambiguous", "warning_codes"] == ["below_working_snr", "peak_unreliable"]
+    assert rows.loc["sn_ia", "warnings"] == [] and rows.loc["ambiguous", "warnings"] == results["ambiguous"].warnings
+    assert rows.loc["dusty", "group"] == "SN II" and rows.loc["dusty", "group_confidence"] == "high"
+    assert rows.loc["ambiguous", "group_probability"] == pytest.approx(results["ambiguous"].group_probability)
+    assert rows.loc["ambiguous", "group_probability_SN_II"] == rows.loc["ambiguous", "group_probability"]
     assert rows.loc["dusty", "spectra_used"] == list(range(20))
     assert rows.loc["clean", "selection_drop"] == [3, 7] and rows.loc["clean", "selection_best"] == 2
     exploded = table.explode(["spectrum_mjd", "phase", "phase_err_high", "phase_err_low"])
     assert (exploded["object_id"] == "dusty").sum() == 20
     if ending == "parquet":
         assert table.attrs["redshift_grid"] == pytest.approx(Model.redshift_grid.tolist())
-        assert table.attrs["record"]["settings"]["schema_version"] == 4
+        assert table.attrs["record"]["settings"]["schema_version"] == SCHEMA_VERSION == 5
     with pytest.raises(ValueError, match="give a .parquet, .csv or .json file"):
         read_results(tmp_path / "results.txt")
 
@@ -783,12 +864,14 @@ def test_results_read_back_as_a_table_in_every_format(ending, tmp_path):
 def test_codes_and_flags_are_stable_lists():
     from strider.io import WARNING_CODES
 
-    assert FLAGS == WARNING_CODES[3:] and WARNING_CODES[:3] == (
+    assert FLAGS == WARNING_CODES[5:] and WARNING_CODES[:5] == (
         "second_redshift",
         "shape_light_curve_disagree",
         "below_training_range",
+        "below_working_snr",
+        "no_working_snr",
     )
-    assert {"poor_match", "dusty", "peak_unreliable", "fit_failed", "errors_mismatch", "low_coverage"} <= set(FLAGS)
+    assert {"poor_match", "peak_unreliable", "fit_failed", "errors_mismatch", "low_coverage"} <= set(FLAGS)
 
 
 def test_results_follow_the_file_ending(tmp_path):
@@ -805,12 +888,15 @@ def test_results_follow_the_file_ending(tmp_path):
     summary = pyarrow.csv.read_csv(tmp_path / "results.csv")
     assert "redshift_posterior" not in summary.column_names and summary.column_names[:2] == ["object_id", "top_class"]
     assert summary.column_names == [name for name in table.column_names if name != "redshift_posterior"]
-    assert table.schema.metadata[b"schema_version"] == b"4" and set(table.column("schema_version").to_pylist()) == {4}
-    renamed = {"class_confidence", "confidence_gap", "snr_per_100A", "best_match_class", "next_best_class"}
-    new = {"peak_mjd", "peak_mjd_err_low", "peak_unreliable", "sn_ia_x1", "ebv_upper_limit", "p_dusty", "dusty"}
+    assert table.schema.metadata[b"schema_version"] == b"5" and set(table.column("schema_version").to_pylist()) == {5}
+    renamed = {"class_confidence", "confidence_gap", "snr_per_100A", "closest_match_class", "runner_up_class"}
+    new = {"peak_mjd", "peak_mjd_err_low", "peak_unreliable", "error_scale", "errors_mismatch"}
     new |= {"closest_templates", "match_quality", "phase", "phase_err_high", "spectrum_mjd", "fit_failed", "group"}
-    new |= {"redshift_err_high", "redshift_err_low", "redshift_ia_err_high", "sn_ia_c_err_low", "ebv_err_high"}
+    new |= {"redshift_err_high", "redshift_err_low", "redshift_ia_err_high"}
+    new |= {"group_probability", "closest_match_group", "group_confidence", "group_confidence_gap"}
+    new |= {f"group_probability_{name}" for name in ("SN_Ia", "Peculiar_Ia", "SN_II", "Stripped_envelope", "Rare")}
     assert not [name for name in table.column_names if name.endswith(("_lower", "_upper", "_95"))]
+    assert not [name for name in table.column_names if name.startswith(("sn_ia_", "ebv")) or "dust" in name]
     assert renamed | new <= set(table.column_names)
     for column in table.columns:  # an empty cell, never NaN or infinite
         values = column.combine_chunks()
@@ -822,18 +908,23 @@ def test_results_follow_the_file_ending(tmp_path):
     one, row = results["dusty"], rows["dusty"]
     assert row["top_class"] == one.top_class == found["dusty"]["top_class"] == summary["top_class"][1].as_py()
     assert row["class_confidence"] == one.class_confidence == summary["class_confidence"][1].as_py() == "high"
-    assert (row["best_match_class"], row["best_match_redshift"]) == one.best_match
-    assert found["dusty"]["best_match"] == {"class": one.best_match[0], "redshift": one.best_match[1]}
+    assert row["group"] == one.group == found["dusty"]["group"] == summary["group"][1].as_py() == "SN II"
+    assert row["group_probability"] == one.group_probability == found["dusty"]["group_probability"] > 0.99
+    assert found["dusty"]["group_probabilities"] == one.group_probabilities
+    assert row["closest_match_group"] == one.closest_match_group == found["dusty"]["closest_match_group"] == "SN II"
+    assert [
+        row[f"group_probability_{name}"] for name in ("SN_Ia", "Peculiar_Ia", "SN_II", "Stripped_envelope", "Rare")
+    ] == (list(one.group_probabilities.values()))
+    assert (row["closest_match_class"], row["closest_match_redshift"]) == one.closest_match
+    assert found["dusty"]["closest_match"] == {"class": one.closest_match[0], "redshift": one.closest_match[1]}
     errors = (one.peak_mjd, one.peak_mjd_err_high, one.peak_mjd_err_low)
     assert (row["peak_mjd"], row["peak_mjd_err_high"], row["peak_mjd_err_low"]) == errors
     assert row["spectrum_mjd"] == one.spectrum_mjd and row["phase"] == one.phase and len(row["phase_err_low"]) == 20
     assert row["phase_err_high"] == one.phase_err_high
     assert (row["redshift_err_high"], row["redshift_err_low"]) == (one.redshift_err_high, one.redshift_err_low)
     assert found["dusty"]["redshift_ia_err_high"] == row["redshift_ia_err_high"]
-    assert row["dusty"] is True and row["p_dusty"] == one.p_dusty and row["ebv_status"] == "measured"
-    assert row["sn_ia_x1"] is None and row["sn_ia_status"] == "not measured: not SN Ia" and row["fit_failed"] is False
-    clean = rows["clean"]
-    assert clean["closest_templates"] == ["SN 2013by", "SN 2007od", "SN 2014G"] and clean["ebv_upper_limit"] is True
+    assert row["fit_failed"] is False and row["poor_match"] is False
+    assert rows["clean"]["closest_templates"] == ["SN 2013by", "SN 2007od", "SN 2014G"]
     assert summary["closest_templates"][2].as_py() == "SN 2013by; SN 2007od; SN 2014G"
     assert found["clean"]["closest_templates"][0] == {
         "name": "SN 2013by",
@@ -844,11 +935,13 @@ def test_results_follow_the_file_ending(tmp_path):
         rows["ambiguous"]["peak_unreliable"] is True
         and rows["ambiguous"]["peak_unreliable_reason"] == "outside the dates tried"
     )
-    assert rows["ambiguous"]["warning_codes"] == ["peak_unreliable"] and found["ambiguous"]["status"] == "ok"
+    assert rows["ambiguous"]["warning_codes"] == ["below_working_snr", "peak_unreliable"]
+    assert found["ambiguous"]["status"] == "ok"
     assert "log_evidence" not in found["dusty"]
     assert len(found["dusty"]["redshift_posterior"]) == len(found["dusty"]["redshift_grid"])
     assert found["failed"]["failure"].startswith("ValueError") and summary["failure"][4].as_py().startswith("Value")
-    assert rows["failed"]["status"] == "failed" and rows["failed"]["p_ia"] is None and rows["failed"]["dusty"] is None
+    failed = rows["failed"]
+    assert failed["status"] == "failed" and failed["p_ia"] is None and failed["poor_match"] is None
     with pytest.raises(ValueError, match="give a file ending in .parquet, .csv, .json"):
         write_results(results, tmp_path / "results.txt", model)
 
@@ -943,6 +1036,21 @@ def test_object_ids_need_not_be_text(tmp_path):
         assert [name.decode() for name in found["object_id"]] == ["0", "1", "2"]
 
 
+def test_every_warning_code_has_a_column_of_its_own(tmp_path):
+    pytest.importorskip("pandas")
+    from strider.io import WARNING_CODES, read_results
+
+    results = {"ambiguous": result("ambiguous"), "sn_ia": result("sn_ia"), "failed": "ValueError: no usable spectrum"}
+    for ending in ("parquet", "csv"):
+        write_results(results, tmp_path / f"results.{ending}", Model())
+        table = read_results(tmp_path / f"results.{ending}").set_index("object_id")
+        assert set(WARNING_CODES) <= set(table.columns), ending
+        found = table.loc["ambiguous"]
+        assert found["below_working_snr"] == found["peak_unreliable"] == True  # noqa: E712
+        assert not found["second_redshift"] and not found["fit_failed"] and not table.loc["sn_ia", "below_working_snr"]
+        assert table.loc["failed", list(WARNING_CODES)].isna().all()  # empty for a failure
+
+
 def test_a_result_writes_json_without_nan_and_pickles_without_its_spectra():
     import pickle
 
@@ -950,7 +1058,7 @@ def test_a_result_writes_json_without_nan_and_pickles_without_its_spectra():
     one._source = "the model and the spectra"
     found = json.loads(json.dumps(one.to_dict(), allow_nan=False))
     assert found["snr_per_100A"] is None and found["phase"] == [None] * 17 and found["redshift_ia"] is None
-    assert found["phase_err_high"] == one.phase_err_high and found["ebv_upper_limit"] is True
+    assert found["phase_err_high"] == one.phase_err_high
     assert "redshift_interval_95" not in found and found["redshift_err_low"] == one.redshift_err_low
     assert found["class_redshift_posterior"]["Ia"] == [None] * len(one.redshift_grid)
     copied = pickle.loads(pickle.dumps(one))
@@ -1173,7 +1281,7 @@ def test_each_row_says_how_its_object_was_run(model, tmp_path):
     model.classify_many(objects, tmp_path / "one.parquet")
     rows = {row["object_id"]: row for row in pq.read_table(tmp_path / "one.parquet").to_pylist()}
     one, result = rows["sn_ia"], model.classify(objects["sn_ia"])
-    assert one["status"] == "ok" and one["schema_version"] == 4
+    assert one["status"] == "ok" and one["schema_version"] == SCHEMA_VERSION
     assert one["warning_codes"] == result.warning_codes and one["n_spectra_used"] == len(result.spectra_used)
     assert one["input_fingerprint"] == input_fingerprint(objects["sn_ia"])
     assert one["last_mjd_used"] == max(objects["sn_ia"].spectra[i].mjd for i in result.spectra_used)
@@ -1237,8 +1345,13 @@ def test_a_peak_date_is_read_with_each_transient_like_its_host_redshift(tmp_path
 
     transient = strider.load_example()
     rows = pixel_rows(transient)
-    given = Transient.from_table(rows | {"peak_mjd": np.full(len(rows["mjd"]), 61942.2)})
-    assert (given.peak_mjd, given.peak_mjd_error) == (61942.2, None) and given.host_redshift is None
+    dated = {"peak_mjd": np.full(len(rows["mjd"]), 61942.2), "peak_mjd_error": np.full(len(rows["mjd"]), 3.0)}
+    given = Transient.from_table(rows | dated)
+    assert (given.peak_mjd, given.peak_mjd_error) == (61942.2, 3.0) and given.host_redshift is None
+    with pytest.raises(ValueError, match="the table gives a peak_mjd without a peak_mjd_error. Give the peak date's"):
+        Transient.from_table(rows | {"peak_mjd": dated["peak_mjd"]})
+    no_dates = Transient.from_table(rows | {"peak_mjd": np.full(len(rows["mjd"]), np.nan)})  # an empty column is fine
+    assert no_dates.peak_mjd is None and no_dates.peak_mjd_error is None
     with pytest.raises(ValueError, match="gives 2 values of peak_mjd"):
         Transient.from_table(rows | {"peak_mjd": np.arange(len(rows["mjd"])) % 2 + 61942.0})
     objects = {"dated": Transient(transient.spectra, peak_mjd=61942.2, peak_mjd_error=4.0), "plain": transient}
@@ -1246,9 +1359,29 @@ def test_a_peak_date_is_read_with_each_transient_like_its_host_redshift(tmp_path
     found = read_spectra(tmp_path / "spectra.parquet")
     assert (found["dated"].peak_mjd, found["dated"].peak_mjd_error) == (61942.2, 4.0)
     assert found["plain"].peak_mjd is None and found["plain"].peak_mjd_error is None
-    spectra_table({"one": transient}, tmp_path / "differs.parquet", lambda row: row | {"peak_mjd": row["mjd"]})
+    spectra_table(
+        {"one": transient},
+        tmp_path / "differs.parquet",
+        lambda row: row | {"peak_mjd": row["mjd"], "peak_mjd_error": 3.0},
+    )
     reason = dict(iter_spectra(tmp_path / "differs.parquet"))["one"]
     assert reason == "its peak_mjd differs between rows; give the same peak_mjd on every row of an object"
+    spectra_table({"one": transient}, tmp_path / "undated.parquet", lambda row: row | {"peak_mjd": 61942.2})
+    with pytest.raises(ValueError, match="object one: it gives a peak_mjd without a peak_mjd_error. Give the peak"):
+        read_spectra(tmp_path / "undated.parquet")  # a table is refused when a transient has a date and no error
+    spectra_table({"one": transient}, tmp_path / "empty.parquet", lambda row: row | {"peak_mjd": float("nan")})
+    assert read_spectra(tmp_path / "empty.parquet")["one"].peak_mjd is None  # no dates, so no error needed
+    without = read_spectra(tmp_path / "undated.parquet", columns=dict.fromkeys(("peak_mjd", "peak_mjd_error")))
+    assert without["one"].peak_mjd is None  # columns not read, as when --peak-date replaces them
+    write_spectra({"dated": objects["dated"], "half": transient}, tmp_path / "half.parquet")
+    table = pq.read_table(tmp_path / "half.parquet").to_pylist()
+    for row in table:
+        row["peak_mjd"] = 61942.2  # every transient has a date, one without its error
+    pq.write_table(pa.Table.from_pylist(table), tmp_path / "half.parquet")
+    read = dict(iter_spectra(tmp_path / "half.parquet"))
+    assert read["dated"].peak_mjd_error == 4.0 and read["half"].startswith(
+        "it gives a peak_mjd without a peak_mjd_error"
+    )
     # without a peak date the fingerprint survives the round trip; a peak date and its error change it
     assert input_fingerprint(transient) == input_fingerprint(found["plain"])
     assert input_fingerprint(found["dated"]) not in {
@@ -1275,7 +1408,9 @@ def test_a_transient_level_column_must_hold_numbers(tmp_path):
     from strider.io import iter_spectra
 
     transient = strider.load_example()
-    spectra_table({"words": transient}, tmp_path / "words.parquet", lambda row: row | {"peak_mjd": "soon"})
+    spectra_table(
+        {"words": transient}, tmp_path / "words.parquet", lambda row: row | {"peak_mjd": "soon", "peak_mjd_error": 3.0}
+    )
     assert dict(iter_spectra(tmp_path / "words.parquet"))["words"] == "its peak_mjd must be a number"
     spectra_table({"text": transient}, tmp_path / "text.parquet", lambda row: row | {"host_redshift": "0.85"})
     assert dict(iter_spectra(tmp_path / "text.parquet"))["text"].host_redshift == 0.85  # a number given as text
@@ -1297,13 +1432,13 @@ def test_without_a_peak_date_the_report_says_why():
     ilot = {"ILOT": 0.9, "TDE": 0.1}
     one = result("clean", class_probabilities=ilot, derived_class="ILOT", peak_mjd=None, peak_mjd_err_high=None)
     one.phase = one.phase_err_high = one.phase_err_low = one.peak_mjd_err_low = None
-    assert one.summary().splitlines()[3] == "  Peak date      not measured    no template for ILOT"
+    assert one.summary().splitlines()[4] == "  Peak date      not measured    no template for ILOT"
     assert "  Peak date      not measured    no template for ILOT" in one.report().splitlines()
     one.derived_failures = {"peak date": "ValueError: no trial date"}
-    assert one.summary().splitlines()[3] == "  Peak date      not measured    ValueError: no trial date"
+    assert one.summary().splitlines()[4] == "  Peak date      not measured    ValueError: no trial date"
     one.derived_class = None
     one.derived_failures = {}
-    assert one.summary().splitlines()[3] == "  Peak date      not measured"
+    assert one.summary().splitlines()[4] == "  Peak date      not measured"
 
 
 def test_the_given_line_says_what_was_given_besides_the_spectra():
@@ -1393,63 +1528,80 @@ def test_spectra_left_out_are_counted_as_given():
     assert chosen.spectra_given == 30  # counted before the spectra were chosen by date
 
 
-def test_the_closest_known_are_named_for_every_class_but_sn_ia():
+def test_similar_supernovae_are_named_for_every_class_but_sn_ia():
     names = [("SN 2013by", 0.6), ("a template with a very long name indeed, from somewhere", 0.3), ("SN 2014G", 0.1)]
     lines = result("clean", closest_templates=names).report().splitlines()
-    first = next(n for n, line in enumerate(lines) if line.startswith("  Closest known"))
-    assert lines[first : first + 2] == [
-        "  Closest known  SN 2013by, a template with a very long name indeed, from",
+    first = next(n for n, line in enumerate(lines) if line.startswith("  Similar to"))
+    assert lines[first - 1].startswith("                 IIL") and lines[first : first + 2] == [  # after the scores
+        "  Similar to     SN 2013by, a template with a very long name indeed, from",
         "                 somewhere, SN 2014G",
     ]
+    fancy = result("clean")._detail_lines(plain=False)
+    assert "  SIMILAR TO     SN 2013by, SN 2007od, SN 2014G" in fancy
     assert not any(
-        ("Closest" in line or "SALT3 x1 0" in line)
+        ("Similar" in line or "SALT3 x1 0" in line)
         for line in result("sn_ia", closest_templates=[("SALT3 x1 0, c -0.1", 1.0)]).report().splitlines()
     )
 
 
-def built_up(name="ambiguous", counts=(1, 2, 3, 30, 62), **changes):
-    """A case's result with a build-up made of the case itself at each number of spectra."""
+def built_up(name="ambiguous", counts=(1, 2, 3, 30, 62), ranked=True, **changes):
+    """A case's result with a build-up made of the case itself at each number of spectra, and with ``ranked`` each
+    step's most likely classes, as a run keeps them for the report."""
     from strider.io import accumulation
 
     one = result(name, **changes)
     steps = {k: result(name, spectrum_mjd=one.spectrum_mjd[:k], spectra_used=list(range(k)), **changes) for k in counts}
     one.accumulation = accumulation(steps)
+    if ranked:
+        one._build_up_classes = [step._ranked()[:3] for step in steps.values()]
     return one
 
 
-def test_a_build_up_prints_as_a_table_after_the_report():
+def test_a_build_up_is_a_table_spectrum_by_spectrum_after_the_report():
     one = built_up()
     lines = one.report("ambiguous").splitlines()
-    first = lines.index("How it built up as the spectra arrived")
-    assert lines[first + 1].split() == [
-        "Spectra",
-        "Last",
-        "MJD",
-        "Class",
-        "Redshift",
-        "Peak",
-        "MJD",
-        "(days)",
-        "P(Ia)",
+    first = lines.index("  Spectrum by spectrum")
+    assert lines[first - 1] == "" and lines[first + 1 :] == [
+        "  Spectra Last MJD Top classes              Redshift               Peak date",
+        "  1       62139.4  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, -0.052) MJD 62020.5",
+        "  2       62143.8  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, -0.052) MJD 62020.5",
+        "  3       62147.9  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, -0.052) MJD 62020.5",
+        "  30      62296.1  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, -0.052) MJD 62020.5",
+        "  62      62463.4  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, -0.052) MJD 62020.5",
     ]
-    assert lines[first + 2] == "  1       62139.36 IIP 66% 1.000 (+0.097, -0.052) 62020.5 (+43.0, -27.8) <1%"
-    assert len(lines) == first + 7 and all(len(line) <= WIDTH for line in lines)
-    assert "How it built up" not in result("ambiguous").report() and "How it built up" not in one.summary()
-    long = {"Ia-but-with-a-long-name": 0.9, "IIP": 0.1}
-    wide = built_up(class_probabilities=long).report().splitlines()
-    first = wide.index("How it built up as the spectra arrived")
-    assert wide[first + 1].endswith("P(Ia)") and all(len(line) <= WIDTH for line in wide)  # P(Ia) is always given
-    assert wide[first + 2] == "  1       62139.36 Ia-but-with... 1.000 (+0.097, -0.052) 62021 (+43, -28) <1%"
+    assert all(len(line) <= WIDTH for line in lines) and "Spectrum by spectrum" not in result("ambiguous").report()
+    fancy = one._build_up_lines(plain=False)
+    assert fancy[1:3] == [
+        "  SPECTRUM BY SPECTRUM",
+        "  SPECTRA LAST MJD TOP CLASSES              REDSHIFT               PEAK DATE",
+    ]
+    assert fancy[3] == "  1       62139.4  IIP 66%, IIL 22%, IIb 5% 1.000 (+0.097, −0.052) MJD 62020.5"
+    assert not any("█" in line or "#" in line for line in lines[first:] + fancy)  # no bars
+    alone = built_up("sn_ia", counts=(1,))._build_up_lines()  # one step, its columns two apart
+    assert alone[2:] == [
+        "  Spectra  Last MJD  Top classes  Redshift                Peak date",
+        "  1        62787.0   SN Ia >99%   1.265 (+0.006, -0.007)  MJD 62828.7",
+    ]
+    read = built_up(ranked=False)._build_up_lines()  # read back from a file: the top class alone
+    assert read[3] == "  1        62139.4   IIP 66%      1.000 (+0.097, -0.052)  MJD 62020.5"
 
 
-def test_a_wide_build_up_gives_its_peak_dates_to_the_day_and_keeps_each_class_whole():
-    wide = {"redshift_err_high": 0.789, "redshift_err_low": 0.042, "peak_mjd_err_high": 105.1}
-    lines = built_up("sn_ia", counts=(1, 2, 16), class_probabilities={"Ia": 0.97, "IIP": 0.03}, **wide).report()
-    table = lines.splitlines()[lines.splitlines().index("How it built up as the spectra arrived") + 1 :]
-    assert all(len(line) <= WIDTH for line in table)
-    assert table[1] == "  1        62787.02  SN Ia 97%  1.265 (+0.789, -0.042)  62829 (+105, -4)  >99%"
-    narrow = built_up("sn_ia", counts=(1, 16)).report().splitlines()
-    assert narrow[-1].endswith("62828.7 (+3.6, -3.9) >99%")  # to a tenth of a day when it fits
+def test_a_long_build_up_shows_its_first_and_last_steps():
+    lines = built_up(counts=range(1, 31))._build_up_lines()
+    assert [line.split()[0] for line in lines[3:]] == ["1", "2", "3", "4", "5", "...", "26", "27", "28", "29", "30"]
+    assert built_up(counts=range(1, 31))._build_up_lines(plain=False)[8] == "  …"
+    assert len(built_up(counts=range(1, 21))._build_up_lines()) == 3 + 20  # 20 steps in full
+
+
+def test_a_wide_build_up_gives_its_peak_dates_to_the_day_then_fewer_classes():
+    wide = {"redshift_err_high": 0.789, "redshift_err_low": 0.042}
+    long = {"Ia-but-with-a-long-name": 0.5, "IIP-also-long": 0.3, "IIb": 0.2}
+    lines = built_up(counts=(1, 62), class_probabilities=long, **wide)._build_up_lines()
+    assert all(len(line) <= WIDTH for line in lines)
+    assert lines[3] == "  1       62139.4  Ia-but-with-a-long-name 50% 1.000 (+0.789, -0.042) MJD 62021"
+    cut = {"Ia-but-with-a-name-far-too-long-for-any-table-at-all": 0.5, "IIP": 0.3, "IIb": 0.2}
+    lines = built_up(counts=(1, 62), class_probabilities=cut, **wide)._build_up_lines()
+    assert lines[3] == "  1       62139.4  Ia-but-with-a-name-far-to... 1.000 (+0.789, -0.042) MJD 62021"
 
 
 def test_a_build_up_travels_in_the_results_row_and_has_a_file_of_its_own(tmp_path):

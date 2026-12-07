@@ -1,11 +1,12 @@
 STRIDER documentation
 =====================
 
-- `How STRIDER works <how_it_works.rst>`__
 - `Installation <installation.rst>`__
-- `Running STRIDER <usage.rst>`__
-- `Running many transients <running_at_scale.rst>`__
-- `Reading the results <results.rst>`__
-- `Models <models.rst>`__
 - `Tutorial <tutorial.ipynb>`__
+- `Running STRIDER <usage.rst>`__
+- `Reading a result <reading.rst>`__
+- `Running many transients <running_at_scale.rst>`__
+- `Result fields and files <results.rst>`__
+- `How STRIDER works <how_it_works.rst>`__
+- `Models <models.rst>`__
 - `Changes <../CHANGES.rst>`__

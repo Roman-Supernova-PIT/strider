@@ -10,13 +10,18 @@
   "redshift_probability": 0.9999999670027542,
   "redshift_err_high": 0.005994502913727162,
   "redshift_err_low": 0.006550169469202505,
-  "best_match": [
+  "closest_match": [
    "Ia",
    1.2631884813308716
   ],
-  "next_best_class": "Iax",
+  "runner_up_class": "Iax",
+  "network_class": "Ia",
+  "shape_class": "Ia",
+  "light_curve_class": "Ia",
   "confidence_gap": 18.036117330576246,
   "class_confidence": "high",
+  "group_confidence": "high",
+  "group_confidence_gap": 18.036117330576246,
   "warnings": [],
   "days_observed": 94.86559999999736,
   "snr_per_100A": 4.096700708805073,
@@ -99,15 +104,10 @@
    1.603152464035876,
    1.6031524640358725
   ],
-  "sn_ia_x1": 1.0849221643910565,
-  "sn_ia_x1_err_high": 0.7476029114030069,
-  "sn_ia_x1_err_low": 0.7484743749259011,
-  "sn_ia_c": -0.012208371626276455,
-  "sn_ia_c_err_high": 0.03616564749095259,
-  "sn_ia_c_err_low": 0.03632007029309952,
-  "sn_ia_status": "measured",
-  "ebv_status": "not measured: SN Ia",
-  "dusty": false
+  "match_quality": "good",
+  "match_quality_p": 0.41,
+  "match_quality_part": "spectra",
+  "match_quality_group": "SN Ia"
  },
  "dusty": {
   "class_probabilities": {
@@ -120,13 +120,18 @@
   "redshift_probability": 0.999619878616123,
   "redshift_err_high": 0.004787513831504886,
   "redshift_err_low": 0.0043761714740586655,
-  "best_match": [
+  "closest_match": [
    "IIL",
    0.685886025428772
   ],
-  "next_best_class": "IIn",
+  "runner_up_class": "IIn",
+  "network_class": "IIL",
+  "shape_class": "IIL",
+  "light_curve_class": "IIP",
   "confidence_gap": 7.616034227610726,
   "class_confidence": "high",
+  "group_confidence": "high",
+  "group_confidence_gap": 9.81,
   "warnings": [],
   "days_observed": 140.62659999999596,
   "snr_per_100A": 5.252718760906274,
@@ -224,15 +229,7 @@
    2.050247279176915,
    2.050247279176915,
    2.050247279176915
-  ],
-  "sn_ia_status": "not measured: not SN Ia",
-  "ebv": 0.29024867707804547,
-  "ebv_err_high": 0.12219265873942364,
-  "ebv_err_low": 0.11963178081016312,
-  "ebv_upper_limit": false,
-  "p_dusty": 0.9473471333680852,
-  "dusty": true,
-  "ebv_status": "measured"
+  ]
  },
  "clean": {
   "class_probabilities": {
@@ -245,13 +242,18 @@
   "redshift_probability": 0.9883730215571142,
   "redshift_err_high": 0.013692564724438583,
   "redshift_err_low": 0.010746510147116473,
-  "best_match": [
+  "closest_match": [
    "IIL",
    1.1708145141601562
   ],
-  "next_best_class": "IIn",
+  "runner_up_class": "IIn",
+  "network_class": "IIL",
+  "shape_class": "IIn",
+  "light_curve_class": "IIL",
   "confidence_gap": 4.39708694069418,
   "class_confidence": "medium",
+  "group_confidence": "high",
+  "group_confidence_gap": 6.12,
   "warnings": [],
   "days_observed": 119.84709999999905,
   "snr_per_100A": 5.3328010106023465,
@@ -338,14 +340,6 @@
    2.4157435140856336,
    2.4157435140856336
   ],
-  "sn_ia_status": "not measured: not SN Ia",
-  "ebv": 0.05913187213536698,
-  "ebv_err_high": 0.07545735218597915,
-  "ebv_err_low": 0.04317045936474452,
-  "ebv_upper_limit": true,
-  "p_dusty": 0.28230380933040466,
-  "dusty": false,
-  "ebv_status": "measured",
   "closest_templates": [
    [
     "SN 2013by",
@@ -372,14 +366,24 @@
   "redshift_probability": 0.8168150947807715,
   "redshift_err_high": 0.09714209294894705,
   "redshift_err_low": 0.05150610556368462,
-  "best_match": [
+  "closest_match": [
    "IIL",
    0.9972237944602966
   ],
-  "next_best_class": "IIP",
+  "runner_up_class": "IIP",
+  "network_class": "IIP",
+  "shape_class": "IIL",
+  "light_curve_class": "IIL",
   "confidence_gap": 0.9723969269213377,
   "class_confidence": "low",
-  "warnings": [],
+  "group_confidence": "medium",
+  "group_confidence_gap": 2.64,
+  "warnings": [
+   "IIP classified reliably only from S/N 2 per 100 \u00c5 in simulations"
+  ],
+  "warning_codes": [
+   "below_working_snr"
+  ],
   "days_observed": 324.0146999999997,
   "snr_per_100A": 0.8058262932270799,
   "derived_class": "IIP",
@@ -645,9 +649,6 @@
    21.473896574432246,
    21.473896574432246
   ],
-  "sn_ia_status": "not measured: not SN Ia",
-  "ebv_status": "not measured: S/N below 1",
-  "dusty": false,
   "match_quality": "not assessed: S/N below 4"
  }
 }

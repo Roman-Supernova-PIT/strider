@@ -1,8 +1,8 @@
 """Reading spectra and writing results: `Transient` and `Classification`, the readers of the input formats and the
 writers of the results files.
 
-A number that does not apply is written empty (None), never NaN or infinite. docs/usage.rst gives the input formats
-and docs/results.rst the results files.
+A number that does not apply is written empty (None), never NaN or infinite. The documentation (docs/ in the
+repository) gives the input formats and the results files.
 """
 
 import hashlib
@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .posterior import central_interval
+from .posterior import SHORT_GROUPS, central_interval, class_groups
 from .preprocess import _spectra, snr_per_100A
 
 __all__ = [
@@ -48,26 +48,61 @@ __all__ = [
 ]
 
 EXAMPLE = files("strider") / "data" / "example.parquet"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # the stable codes of a result's warnings and flags, in the order a result lists them
 WARNING_CODES = (
     "second_redshift",
     "shape_light_curve_disagree",
     "below_training_range",
+    "below_working_snr",
+    "no_working_snr",
     "few_classes_trained",
     "fit_failed",
     "time_series_failed",
     "derived_failed",
     "peak_unreliable",
     "poor_match",
-    "dusty",
     "errors_mismatch",
     "low_coverage",
     "host_redshift_overruled",
 )
-FLAGS = WARNING_CODES[3:]  # the codes a result also holds as flags: all but the Class confidence line's
+FLAGS = WARNING_CODES[5:]  # the codes a result also holds as flags: all but the Class confidence line's
+# each code in a few plain words, as `strider info` counts them
+WARNING_WORDS = {
+    "second_redshift": "second redshift",
+    "shape_light_curve_disagree": "shape and light-curve scores disagree",
+    "below_training_range": "redshift below the class's training range",
+    "below_working_snr": "S/N below where the class is classified reliably",
+    "no_working_snr": "class not shown to be classified reliably",
+    "few_classes_trained": "few classes trained at the redshift",
+    "fit_failed": "joint fit failed",
+    "time_series_failed": "time-series network failed",
+    "derived_failed": "an output not measured after an error",
+    "peak_unreliable": "peak date unreliable",
+    "poor_match": "poor fit",
+    "errors_mismatch": "errors do not match the scatter",
+    "low_coverage": "spectra cover too little of the prism's range",
+    "host_redshift_overruled": "host redshift overruled",
+}
+# each status of a results row in plain words
+STATUS_WORDS = {
+    "ok": "classified",
+    "fit_only": "classified by the joint fit only",
+    "time_series_only": "classified by the time-series network only",
+    "failed": "not classified",
+}
+# the warning of a second redshift peak, which holds `SECOND_PEAK` of the probability or more
+SECOND_REDSHIFT, SECOND_PEAK = "second redshift near z {redshift:.2f} ({probability:.0%})", 0.1
 # the Class confidence line's warning that the main redshift lies below the top class's training transients
 TRAINING_RANGE_WARNING = "z below the {name} training range (z ≥ {start:.2f})"
+# its warnings that the S/N is below the top class's working S/N, or that the class has none
+WORKING_SNR_WARNING = "{name} classified reliably only from S/N {snr:g} per 100 Å in simulations"
+UNRELIABLE_WARNING = "{name}: no S/N at which it was shown to be classified reliably in simulations"
+# why a peak date is refused without its error
+PEAK_ERROR_NEEDED = (
+    "Give the peak date's error (1σ, days): about 3 for a SALT3 t0 of a known SN Ia, 1-3 weeks from photometry of an "
+    "unknown transient. A tight peak date leans results toward SN Ia."
+)
 # why the class and group confidence are not assessed where few classes are trained (``few_classes_trained``)
 FEW_CLASSES = "few classes trained at this redshift"
 PEAK_NOTES = {
@@ -83,11 +118,9 @@ NOTE_ORDER = (
     "low_coverage",
     "poor_match",
     "peak_unreliable",
-    "dusty",
     "few_classes_trained",
     "host_redshift_overruled",
 )
-LEVELS = ("low", "medium", "high")
 # the results table's list columns, and how a CSV file joins each one's items
 LISTS = {
     "warnings": "; ",
@@ -128,9 +161,28 @@ GIVEN_NUMBERS = (
     "peak_mjd",
     "peak_mjd_error",
 )
-INDENT, LABEL, VALUE, WIDTH = 2, 15, 16, 79  # the report's indent, label and value columns, and its longest line
+INDENT, LABEL, VALUE, WIDTH = 2, 15, 16, 80  # the report's indent, label and value columns, and its longest line
 # the report's symbols, and how the plain report spells them in ASCII
-ASCII = ((" · ", ", "), ("−", "-"), ("–", "-"), ("±", "+/-"), ("≥", ">="), ("≤", "<="), ("Å", "A"), ("…", "..."))
+ASCII = (
+    ("−", "-"),
+    ("–", "-"),
+    ("±", "+/-"),
+    ("≥", ">="),
+    ("≤", "<="),
+    ("Å", "A"),
+    ("…", "..."),
+    ("█", "#"),
+    ("▏", " "),
+)
+BAR = 30  # the class probabilities' bars at 100%
+LONG_BUILD_UP, ENDS = 20, 5  # a build-up longer than this shows only its first and last ENDS steps
+# the groups of classes (`strider.posterior.GROUPS`) a fit is compared with, in the plural, and all of them
+GROUP_PLURALS = {
+    "Peculiar Ia": "peculiar SN Ia",
+    "Stripped-envelope": "stripped-envelope supernovae",
+    "Rare": "rare transients",
+    "all": "transients",
+}
 # a transient's table columns, each with the names it may have
 COLUMNS = {
     "mjd": ("mjd", "time"),
@@ -182,7 +234,7 @@ class Transient:
     host_redshift, host_redshift_error : float, optional
         The host galaxy's redshift and its 1σ error. Give both or neither.
     peak_mjd, peak_mjd_error : float, optional
-        A known peak date, in MJD, and its 1σ error in observer-frame days (3 if left out). For SN Ia it is the
+        A known peak date, in MJD, and its 1σ error in observer-frame days. Give both or neither. For SN Ia it is the
         B-band maximum, such as a SALT3 fit's t0.
     selection : dict, optional
         How the spectra were chosen from those given (`select`).
@@ -197,7 +249,9 @@ class Transient:
 
     def __post_init__(self):
         if self.peak_mjd is None and self.peak_mjd_error is not None:
-            raise ValueError("it gives a peak_mjd_error without a peak_mjd; give both, or the peak_mjd alone")
+            raise ValueError("it gives a peak_mjd_error without a peak_mjd; give both")
+        if self.peak_mjd is not None and self.peak_mjd_error is None:
+            raise ValueError(f"it gives a peak_mjd without a peak_mjd_error. {PEAK_ERROR_NEEDED}")
 
     @classmethod
     def from_table(cls, table) -> "Transient":
@@ -262,6 +316,9 @@ class Transient:
             if len(values) > 1:
                 raise ValueError(f"the table gives {len(values)} values of {key}; give the same on every row")
             host.append(None if np.isnan(values[0]) else float(values[0]))
+        known = dict(zip(KNOWN, host))
+        if known["peak_mjd"] is not None and known["peak_mjd_error"] is None:
+            raise ValueError(f"the table gives a peak_mjd without a peak_mjd_error. {PEAK_ERROR_NEEDED}")
         return cls(spectra, *host)
 
 
@@ -284,7 +341,7 @@ def select(
         How many spectra to keep: those with the highest S/N per 100 Å over 1.0-1.6 µm, the earlier on a tie. A
         spectrum that covers too little of that range comes last.
     drop : sequence of int, optional
-        The spectra to leave out, by their number in the input, counting from 1, as the report numbers them.
+        The spectra to leave out, by their number in the input's order, counting from 1.
 
     Returns
     -------
@@ -317,7 +374,7 @@ def select(
     if not all(_whole(n) for n in drop):
         raise TypeError(f"drop takes spectrum numbers, whole numbers counting from 1, not {drop!r}")
     if any(n < 1 for n in drop):
-        raise ValueError(f"drop takes spectrum numbers counting from 1, as the report numbers them, not {min(drop)}")
+        raise ValueError(f"drop takes spectrum numbers counting from 1 in the input's order, not {min(drop)}")
     drop = sorted({int(n) for n in drop}) or None
     if start is None and end is None and best is None and drop is None:
         return transient
@@ -470,6 +527,21 @@ def _ascii(text):
     return text
 
 
+# what a wrapped line keeps whole: a bracket, an S/N and a pair of errors
+KEPT = re.compile(r"\([^()]*\)|S/N (\S+ per 100 [ÅA]|not measured)|similar S/N|(each )?(\+\S+, [−-]\S+|(±|\+/-) \S+)")
+
+
+def _wrap(text, width):
+    """``text`` wrapped to ``width``, never inside brackets, an S/N or a pair of errors."""
+    kept = re.sub(KEPT, lambda found: found[0].replace(" ", "\0"), text)
+    return [line.replace("\0", " ") for line in textwrap.wrap(kept, width, break_on_hyphens=False)]
+
+
+def _bar(probability, length):
+    """A probability as a bar of whole blocks, ``length`` long at 100%, or a sliver below half a block."""
+    return "█" * round(length * probability) or "▏"
+
+
 def _render(rows, plain=True, paint=None):
     """The report lines of ``rows`` within `WIDTH`, long values wrapping onto indented lines. ``plain`` gives ASCII;
     otherwise labels are capitals and ``paint(text, part, tone)`` may colour each part."""
@@ -480,12 +552,15 @@ def _render(rows, plain=True, paint=None):
             (_ascii(text) for text in (label, value, context)) if plain else (label.upper(), value, context)
         )
         lead = " " * INDENT + paint(f"{label:<{LABEL}}", "label", tone) if label else " " * start
-        values = textwrap.wrap(value, WIDTH - start, break_on_hyphens=False) or [""]
+        if len(label) >= LABEL:  # too long for its column: the value goes below it
+            lines.append(lead)
+            lead = " " * start
+        values = _wrap(value, WIDTH - start) or [""]
         column = start + max(width, len(values[-1]) + 2)
         if context and WIDTH - column < min(len(context), 20):  # no room beside the value: below it
             column = start + VALUE
             values.append("")
-        contexts = textwrap.wrap(context, WIDTH - column, break_on_hyphens=False) if context else []
+        contexts = _wrap(context, WIDTH - column) if context else []
         for n, part in enumerate(values):
             line = (lead if n == 0 else " " * start) + paint(part, "value", tone)
             if n == len(values) - 1 and contexts:
@@ -541,17 +616,29 @@ def _date(value, above, below, unit=" days"):
     return _uncertain(value, above, below, most=1, unit=unit)
 
 
+def _build_up_row(step, ranked, decimals=1):
+    """One step of a build-up as text: its number of spectra, last date, classes with 1% or more (the top one
+    always), redshift and peak date, to ``decimals`` decimals of a day at most."""
+    redshift = " ".join(_uncertain(step["redshift"], step["redshift_err_high"], step["redshift_err_low"]))
+    peak = step["peak_mjd"]
+    if peak is not None and np.isfinite(peak):
+        peak = "MJD " + _uncertain(peak, step["peak_mjd_err_high"], step["peak_mjd_err_low"], most=decimals)[0]
+    else:
+        peak = "–"
+    named = [f"{_name(label)} {_percent(p)}" for n, (label, p) in enumerate(ranked[:3]) if n == 0 or p >= 0.01]
+    return [str(step["spectra"]), f"{step['last_mjd']:.1f}", ", ".join(named), redshift, peak]
+
+
 def _applies(status):
-    """Whether an output not measured still applies to the class: not if the class itself left it out."""
-    return status.partition(": ")[2] not in ("not SN Ia", "SN Ia", "class")
+    """Whether an output not assessed still applies to the class: not if the class itself left it out."""
+    return status.partition(": ")[2] != "class"
 
 
-def _why(status, name=None):
-    """A status as the report gives it, kind and reason: ``not measured: S/N below 1`` as ``not measured`` and
-    ``S/N per 100 Å below 1``."""
+def _why(status):
+    """A status as the report gives it, kind and reason: ``not assessed: S/N below 4`` as ``not assessed`` and
+    ``S/N per 100 Å below 4``."""
     kind, _, reason = status.partition(": ")
-    plain = {"SN Ia": "SN Ia: its colour is c", "class": f"not for {_name(name)}"}
-    return kind, plain.get(reason, reason.replace("S/N", "S/N per 100 Å"))
+    return kind, reason.replace("S/N", "S/N per 100 Å")
 
 
 class Redshift(NamedTuple):
@@ -565,11 +652,15 @@ class Redshift(NamedTuple):
 
 @dataclass(repr=False)
 class Classification:
-    """The result for one transient. docs/results.rst explains each field and status in full.
+    """The result for one transient. Result fields and files, in the documentation (docs/ in the repository),
+    explains each field and status in full.
 
     ``print(result)`` gives its summary, ``result.report()`` the full report and ``result.plot()`` its figure. Numbers
     that do not apply are None, and a gap with nothing to compare is NaN. Each ``<name>_err_high`` and
-    ``<name>_err_low`` is the distance from the value up and down to an end of its central 68% interval.
+    ``<name>_err_low`` is the distance from the value up and down to an end of its central 68% interval. Its properties
+    ``top_class``, ``second_class``, ``group`` and ``group_probabilities``, and their probabilities, follow from
+    ``class_probabilities``; ``closest_match_group``, the group the group confidence is read for, from
+    ``closest_match``.
 
     Attributes
     ----------
@@ -588,9 +679,10 @@ class Classification:
     log_evidence: (classes, redshifts) the probability map: the weighted log scores before any prior, -inf untrained
     trained_classes: the classes with training transients at ``redshift``
     flags: each flag of `strider.io.FLAGS`, True where set
-    best_match: the class and redshift that best match the data, within those allowed, before any other prior
-    next_best_class: the best other class allowed, at its own best redshift; None with one class allowed
-    confidence_gap: how far the best match leads the next-best class, in log units; NaN with one class allowed
+    closest_match: the class and redshift that best match the data, within those allowed, before any other prior
+    runner_up_class: the best other class allowed, at its own best redshift; None with one class allowed
+    confidence_gap: how far the closest match leads the runner-up, a difference of scores, not odds or a Bayes
+    factor; NaN with one class allowed
     class_confidence: ``high``, ``medium`` or ``low``, read from the gap; ``not assessed`` with one class allowed or
     where few classes are trained (``few_classes_trained``)
     warnings: why the class may be less clear than its confidence says, as the summary gives them
@@ -598,31 +690,32 @@ class Classification:
     spectrum_mjd: the MJD of each spectrum used
     days_observed: observer-frame days from the first spectrum used to the last
     snr_per_100A: the S/N per 100 Å over 1.0-1.6 µm of the spectra used, combined
-    group, group_confidence, group_confidence_gap: the best match's group of classes, its confidence and its gap
+    group_confidence, group_confidence_gap: the class confidence and its gap for the closest match's group of classes
+    (`strider.posterior.GROUPS`), against the best class of another group
+    network_class, shape_class, light_curve_class: the class each score prefers, as the closest match is read, from
+    the time-series network, the shape score or the light-curve score; None where its part was not used
     spectra_dropped: why each spectrum left out was left out, by its position in the input
     selection: how the spectra were chosen by date (`strider.io.select`), or None
     given: what was given besides the spectra: ``classes``, ``redshift_range`` (an open end None), ``host_redshift``,
     ``peak_mjd`` and ``max_spectra``
-    accumulation: how the result built up as the spectra arrived, one row of `strider.io.BUILD_UP` each, or None
+    accumulation: how the result built up spectrum by spectrum, one row of `strider.io.BUILD_UP` each, or None
     redshift_range: the redshift range the result was restricted to, or None
     warning_codes: a stable code for each warning and each flag set, in the order of `strider.io.WARNING_CODES`
     fit_failure, time_series_failure: why the joint spectral fit or the time-series network could not be used
-    derived_failures: why each derived output that raised an error was not measured, by its name
-    derived_class, derived_redshift: where the derived outputs are read: the top class at the grid redshift nearest its
-    own (``class_redshifts``)
+    derived_failures: why the peak date, closest templates, match quality or error scale could not be measured, by
+    name
+    derived_class, derived_redshift: the class and redshift the peak date, phases, closest templates and match quality
+    are given for: the top class, at the grid redshift nearest its own (``class_redshifts``)
     peak_mjd, peak_mjd_err_high, peak_mjd_err_low: the class template's peak date (for SN Ia the B-band maximum), MJD
     peak_unreliable_reason: ``outside the dates tried`` or ``very bright`` when the peak date is unreliable
     phase, phase_err_high, phase_err_low: each spectrum's phase, in rest-frame days from the peak date
-    sn_ia_x1, sn_ia_c (each with its errors): the SN Ia SALT3 stretch and colour
-    sn_ia_status: ``measured``, or ``not measured:`` and why
-    ebv, ebv_err_high, ebv_err_low: the host galaxy's dust reddening E(B−V), in mag, its median
-    ebv_upper_limit: whether E(B−V) is an upper limit, its posterior peaking at no dust
-    p_dusty: the probability that E(B−V) is above 0.1
-    ebv_status: ``measured``, or ``not measured:`` and why
-    closest_templates: the top class's templates that best match the data, with their weights
+    closest_templates: the top class's templates that best match the data, with their weights, which the report
+    gives as similar supernovae
     match_quality: ``good``, ``poor``, or ``not assessed:`` and why
-    match_quality_p, match_quality_part: how rare so poor a fit is, and the part that fits worse
-    noise_scale: the joint spectral fit's median scale on the errors, about 1 when they describe the noise
+    match_quality_p, match_quality_part: how rare so poor a fit is, and which fits worse: ``spectra`` or ``light
+    curve``
+    match_quality_group: the group of classes the fit was compared with, or ``all`` for every class
+    error_scale: the joint spectral fit's median scale on the errors, about 1 when they describe the noise
     """
 
     model: str
@@ -643,8 +736,8 @@ class Classification:
     log_evidence: np.ndarray
     trained_classes: list[str]
     flags: dict[str, bool]
-    best_match: tuple[str, float]
-    next_best_class: str | None
+    closest_match: tuple[str, float]
+    runner_up_class: str | None
     confidence_gap: float
     class_confidence: str
     warnings: list[str]
@@ -652,9 +745,11 @@ class Classification:
     spectrum_mjd: list[float]
     days_observed: float
     snr_per_100A: float
-    group: str | None = None
     group_confidence: str | None = None
     group_confidence_gap: float = np.nan
+    network_class: str | None = None
+    shape_class: str | None = None
+    light_curve_class: str | None = None
     spectra_dropped: dict[int, str] = field(default_factory=dict)
     selection: dict | None = None
     given: dict = field(default_factory=dict)
@@ -673,24 +768,12 @@ class Classification:
     phase: list[float] | None = None
     phase_err_high: list[float] | None = None
     phase_err_low: list[float] | None = None
-    sn_ia_x1: float | None = None
-    sn_ia_x1_err_high: float | None = None
-    sn_ia_x1_err_low: float | None = None
-    sn_ia_c: float | None = None
-    sn_ia_c_err_high: float | None = None
-    sn_ia_c_err_low: float | None = None
-    sn_ia_status: str = "not measured"
-    ebv: float | None = None
-    ebv_err_high: float | None = None
-    ebv_err_low: float | None = None
-    ebv_upper_limit: bool = False
-    p_dusty: float | None = None
-    ebv_status: str = "not measured"
     closest_templates: list[tuple[str, float]] = field(default_factory=list)
     match_quality: str = "not assessed"
     match_quality_p: float | None = None
     match_quality_part: str | None = None
-    noise_scale: float | None = None
+    match_quality_group: str | None = None
+    error_scale: float | None = None
 
     def __str__(self) -> str:
         return self.summary()
@@ -705,8 +788,8 @@ class Classification:
         return f"<Classification {top} {_percent(probability)}, z {self.redshift:.2f}>"
 
     def summary(self, name: str | None = None) -> str:
-        """Return the summary: the class, redshift, peak date, class confidence with any warnings, the data, what was
-        given and any notes. The errors in brackets give the central 68% range.
+        """Return the summary: the class, its group, redshift, peak date, class confidence with any warnings, the
+        data, what was given and any notes. The errors in brackets give the central 68% range.
 
         Parameters
         ----------
@@ -722,8 +805,8 @@ class Classification:
         return "\n".join([head, *_render(self._summary_rows())])
 
     def report(self, name: str | None = None) -> str:
-        """Return the full report: the summary, the derived outputs, each spectrum's phase and, if it was asked for,
-        how the result built up.
+        """Return the full report: the summary, the fit, the phases, the class each score prefers, similar supernovae
+        and the class probabilities, then, if it was asked for, the result spectrum by spectrum.
 
         Parameters
         ----------
@@ -737,64 +820,79 @@ class Classification:
         return "\n".join([self.summary(name), "", *self._detail_lines(), *self._build_up_lines()])
 
     def _build_up_lines(self, plain=True, paint=None):
-        """The build-up table after a blank line. Too wide for `WIDTH`, its columns close up, then the peak dates are
-        given to the day, and only if it is still too wide is the class cut."""
+        """The spectrum-by-spectrum table after a blank line: for each number of spectra, the last one's date, the
+        three most likely classes with 1% or more, the redshift and the peak date; a long build-up only its first and
+        last steps. Too wide for `WIDTH`, its columns close up, then the peak dates are given to the day, and only if
+        it is still too wide do rows give fewer classes."""
         if not self.accumulation:
             return []
         paint = paint or (lambda text, part, tone: text)
-        heading = ["Spectra", "Last MJD", "Class", "Redshift", "Peak MJD (days)", "P(Ia)"]
-        for decimals in (1, 0):
-            rows = [heading, *(self._build_up_row(step, decimals) for step in self.accumulation)]
-            found = [[_ascii(cell) if plain else cell for cell in row] for row in rows]
-            widths = [max(len(row[k]) for row in found) for k in range(len(heading))]
-            gap = 2 if INDENT + sum(widths) + 2 * (len(widths) - 1) <= WIDTH else 1
-            over = INDENT + sum(widths) + gap * (len(widths) - 1) - WIDTH
-            if over <= 0:
+        fix = _ascii if plain else str
+        ranked = getattr(self, "_build_up_classes", None) or [
+            [(step["top_class"], step["top_probability"])] for step in self.accumulation
+        ]
+        steps = list(zip(self.accumulation, ranked))
+        if len(steps) > LONG_BUILD_UP:
+            steps = [*steps[:ENDS], None, *steps[-ENDS:]]
+        heading = ["Spectra", "Last MJD", "Top classes", "Redshift", "Peak date"]
+        heading = heading if plain else [text.upper() for text in heading]
+        for gap, decimals in ((2, 1), (1, 1), (1, 0)):
+            rows = [None if step is None else [fix(cell) for cell in _build_up_row(*step, decimals)] for step in steps]
+            widths = [max([len(heading[k]), *(len(row[k]) for row in rows if row)]) for k in range(len(heading))]
+            if INDENT + sum(widths) + gap * (len(widths) - 1) <= WIDTH:
                 break
-        if over > 0:  # still too wide: the class name cut to fit
-            widths[2] = max(len(heading[2]), widths[2] - over)
-            for row in found[1:]:
-                row[2] = row[2] if len(row[2]) <= widths[2] else row[2][: widths[2] - 3] + "..."
-        head = "How it built up as the spectra arrived"
-        lines = ["", head if plain else paint(head, "head", "")]
-        for n, row in enumerate(found):
-            line = " " * INDENT + (" " * gap).join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
-            lines.append(paint(line.upper() if n == 0 and not plain else line, "label" if n == 0 else "row", ""))
-        return lines
+        room = max(len(heading[2]), WIDTH - INDENT - gap * (len(widths) - 1) - sum(widths) + widths[2])
+        for row in filter(None, rows):  # still too wide: fewer classes, and at last the class cut
+            while len(row[2]) > room and ", " in row[2]:
+                row[2] = row[2].rsplit(", ", 1)[0]
+            row[2] = row[2] if len(row[2]) <= room else row[2][: room - 3] + "..."
+        widths[2] = max([len(heading[2]), *(len(row[2]) for row in rows if row)])
 
-    @staticmethod
-    def _build_up_row(step, decimals=1):
-        """One row of the build-up table, its peak date to ``decimals`` decimals of a day (`_uncertain`)."""
-        redshift = " ".join(_uncertain(step["redshift"], step["redshift_err_high"], step["redshift_err_low"]))
-        peak = "–"
-        if step["peak_mjd"] is not None and np.isfinite(step["peak_mjd"]):
-            errors = step["peak_mjd_err_high"], step["peak_mjd_err_low"]
-            peak = " ".join(_uncertain(step["peak_mjd"], *errors, most=decimals))
-        top = f"{_name(step['top_class'])} {_percent(step['top_probability'])}"
-        return [str(step["spectra"]), f"{step['last_mjd']:.2f}", top, redshift, peak, _percent(step["p_ia"])]
+        def line(cells):
+            return " " * INDENT + (" " * gap).join(cell.ljust(width) for cell, width in zip(cells, widths)).rstrip()
+
+        title = "Spectrum by spectrum"
+        lines = [
+            "",
+            " " * INDENT + paint(title if plain else title.upper(), "title", ""),
+            paint(line(heading), "label", ""),
+        ]
+        return lines + [" " * INDENT + fix("…") if row is None else line(row) for row in rows]
 
     def _summary_rows(self):
-        """The summary's rows: Class, Redshift, Peak date, Confidence with group and warnings, Data, Given, Notes."""
+        """The summary's rows: Class, Group, Redshift, Peak date, Confidence with warnings, Data, Given, Notes."""
         ranked = [(label, p) for n, (label, p) in enumerate(self._ranked()[:3]) if n == 0 or p >= 0.01]
         (top, p), others = ranked[0], ranked[1:]
+        group = self.group if len(self.group) + 2 <= VALUE else SHORT_GROUPS.get(self.group, self.group)
+        redshift, second = " ".join(self._redshift()), self._second_peak()
         rows = [
             _Row(
-                "Class",
-                _name(top),
-                " · ".join([_percent(p), *(f"{_name(label)} {_percent(q)}" for label, q in others)]),
+                "Class", _name(top), ", ".join([_percent(p), *(f"{_name(label)} {_percent(q)}" for label, q in others)])
             ),
-            _Row("Redshift", " ".join(self._redshift())),
+            _Row("Group", group, _percent(self.group_probability)),
+            _Row("Redshift", redshift if second is None else f"{redshift}, second peak {second}"),
             self._peak_row(),
             _Row("Confidence", self.class_confidence.capitalize(), self._against(), self.class_confidence),
         ]
-        rows += [_Row("", "", warning, "warning") for warning in self.warnings]
-        group, level = self.group_confidence, self.class_confidence
-        if group in LEVELS and level in LEVELS and LEVELS.index(group) > LEVELS.index(level):
-            rows.append(_Row("Group", group.capitalize(), f"{self.group} as a whole", group))
+        if self.closest_match[0] != top:
+            rows.append(_Row("", "", f"most likely overall: {_name(top)}"))
+        shown = [
+            warning
+            for warning in self.warnings
+            if second is None or not warning.startswith(SECOND_REDSHIFT.partition("{")[0])
+        ]
+        rows += [_Row("", "", warning, "warning") for warning in shown]
         rows.append(_Row("Data", *self._spectra()))
         given = self._given()
         rows += [_Row("Given", "; ".join(given), tone="quiet")] if given else []
         return rows + [_Row("" if n else "Notes", note, "", "note") for n, note in enumerate(self._notes())]
+
+    def _second_peak(self):
+        """A second redshift peak that holds 10% of the probability or more, as its redshift and that share."""
+        if len(self.redshift_peaks) < 2 or self.redshift_peaks[1][1] < SECOND_PEAK:
+            return None
+        redshift, probability = self.redshift_peaks[1]
+        return f"{redshift:.2f} ({_percent(probability)})"
 
     def _given(self):
         """What was given besides the spectra, as the summary's Given line says it."""
@@ -863,31 +961,32 @@ class Classification:
         return "" if self.derived_class is None else f"no template for {_name(self.derived_class)}"
 
     def _against(self):
-        """What the class confidence was read against."""
-        best, following = self.best_match[0], self.next_best_class
+        """What the class confidence was read against: the closest match ahead of the runner-up, from the spectra
+        only."""
+        best, following = _name(self.closest_match[0]), self.runner_up_class
         if following is None:
             return "only class allowed"
         if self.class_confidence == "not assessed" and self.flags.get("few_classes_trained"):
             return FEW_CLASSES
-        if best != self.top_class:
-            return f"best match {_name(best)}, next best {_name(following)}"
-        return f"next best {_name(following)}"
+        return f"{best} ahead of the runner-up, {_name(following)} (spectra only)"
 
     def _spectra(self):
-        """The Data row: the spectra used, of how many observed when not all, the days they span and their S/N per
-        100 Å."""
+        """The Data row: the spectra used, of how many observed when not all, the days they span as observed and
+        their S/N per 100 Å."""
         count = len(self.spectra_used)
         context = []
         if count > 1:
             days = f"{self.days_observed:.0f}"
             context.append(
-                f"over {days} day{'s' if days != '1' else ''}" if self.days_observed >= 1.0 else "on one night"
+                f"over {days} day{'s' if days != '1' else ''} observed" if self.days_observed >= 1.0 else "on one night"
             )
         if np.isfinite(self.snr_per_100A):
             context.append(f"S/N {max(self.snr_per_100A, 0.0):.1f} per 100 Å")
+        else:  # the spectra cover too little of 1.0-1.6 µm
+            context.append("S/N not measured")
         if self.spectra_given > count:
-            return f"{count} of {self.spectra_given} observed spectra", " · ".join(context)
-        return f"{count} spectr{'a' if count != 1 else 'um'}", " · ".join(context)
+            return f"{count} of {self.spectra_given} observed spectra", ", ".join(context)
+        return f"{count} spectr{'a' if count != 1 else 'um'}", ", ".join(context)
 
     def _notes(self):
         """The notes, in `NOTE_ORDER`."""
@@ -896,16 +995,12 @@ class Classification:
         texts = {
             "fit_failed": "joint fit failed",
             "time_series_failed": "time-series network failed",
-            "derived_failed": "not measured after an error: "
-            + (", ".join(self.derived_failures) or "a derived output"),
+            "derived_failed": "not measured after an error: " + (", ".join(self.derived_failures) or "an output"),
             "errors_mismatch": "the stated errors do not match the scatter in the spectra",
             "low_coverage": "the spectra cover too little of the prism's range",
-            "poor_match": "poor match to the best template",
+            "poor_match": "poor fit to the best template",
             "peak_unreliable": PEAK_NOTES.get(self.peak_unreliable_reason, "peak date unreliable"),
-            "dusty": f"dusty: E(B−V) {' '.join(_uncertain(self.ebv, self.ebv_err_high, self.ebv_err_low, most=2))}"
-            if self.flags.get("dusty")
-            else None,
-            "few_classes_trained": f"only {trained} trained here; P(Ia) is against these alone"
+            "few_classes_trained": f"only {trained} trained here; P(Ia) compares these only"
             if trained
             else "no class trained here",
             "host_redshift_overruled": f"host redshift {host[0]:.3f} overruled by the spectra"
@@ -915,75 +1010,102 @@ class Classification:
         return [texts[code] for code in NOTE_ORDER if self.flags.get(code)]
 
     def _details(self):
-        """The report block's heading and rows: the derived outputs that apply to the class, or why not measured."""
+        """The report block's heading and rows: the fit that applies to the class, or why not measured, and the
+        phases."""
         if self.derived_class is None:
-            return "Report: no derived outputs" + (", the joint fit failed" if self.flags.get("fit_failed") else ""), []
+            failed = "the joint spectral fit failed, so " if self.flags.get("fit_failed") else ""
+            return f"Report: {failed}no fit or phases", []
         head = f"Report: {_name(self.derived_class)} at z {self.derived_redshift:.2f}"
-        rows = [self._peak_row()]
-        if self.sn_ia_status == "measured":
-            stretch = _uncertain(self.sn_ia_x1, self.sn_ia_x1_err_high, self.sn_ia_x1_err_low, most=2)
-            colour = _uncertain(self.sn_ia_c, self.sn_ia_c_err_high, self.sn_ia_c_err_low, most=3)
-            rows += [_Row("Stretch", " ".join(stretch)), _Row("Colour", " ".join(colour))]
-        elif _applies(self.sn_ia_status):
-            rows.append(_Row("Stretch/colour", *_why(self.sn_ia_status)))
-        dusty = [f"dusty: P(> 0.1) {_percent(self.p_dusty)}"] if self.flags.get("dusty") else []
-        if self.ebv_status != "measured":
-            if _applies(self.ebv_status):
-                rows.append(_Row("Host dust", *_why(self.ebv_status, self.derived_class)))
-        elif self.ebv_upper_limit:
-            limit = f"E(B−V) < {self.ebv + self.ebv_err_high:.2f}"
-            rows.append(_Row("Host dust", limit, "most probable: no dust"))
-            rows += [_Row("", "", item) for item in dusty]
-        else:
-            dust = "E(B−V) " + " ".join(_uncertain(self.ebv, self.ebv_err_high, self.ebv_err_low, most=2))
-            rows.append(_Row("Host dust", dust, " · ".join(dusty)))
-        named = [name for name, _ in self.closest_templates if not re.fullmatch(r".+ template \d+", name)]
-        if self.derived_class != "Ia" and named:  # an SN Ia's templates are its stretch and colour, given above
-            rows.append(_Row("Closest known", ", ".join(named)))
+        rows = []
         if self.match_quality in ("good", "poor") or _applies(self.match_quality):
-            rows.append(_Row("Match quality", *self._match_quality()))
-        return head, rows
+            rows.append(_Row("Fit", *self._fit()))
+        return head, rows + self._phases()
 
-    def _match_quality(self):
-        """The match quality, with the part that fits worse and its p-value beside a poor one."""
-        if self.match_quality not in ("good", "poor") or self.match_quality_p is None:
-            return _why(self.match_quality, self.derived_class)
+    def _similar(self):
+        """The Similar to row: the supernovae behind the closest templates, for every class but SN Ia, whose templates
+        are SALT3 models; none if no template is named after one."""
+        named = [name for name, _ in self.closest_templates if not re.fullmatch(r".+ template \d+", name)]
+        return [_Row("Similar to", ", ".join(named))] if self.derived_class not in (None, "Ia") and named else []
+
+    def _fit(self):
+        """The Fit row: good or poor against simulated transients of the group the fit was compared with and of
+        similar S/N, with how rare so poor a fit is and the part that fits worse, or not assessed and why."""
+        group = GROUP_PLURALS.get(self.match_quality_group or "all", self.match_quality_group)
         if self.match_quality == "good":
-            return "good", ""
-        p = "p < 0.001" if self.match_quality_p < 0.001 else f"p {self.match_quality_p:.2g}"
-        return "poor", " · ".join(filter(None, [self.match_quality_part, p]))
+            return "Good", f"fits as well as simulated {group} of similar S/N"
+        if self.match_quality == "poor" and self.match_quality_p is not None:
+            p = "p < 0.001" if self.match_quality_p < 0.001 else f"p {self.match_quality_p:.2g}"
+            p = ", ".join(filter(None, [p, self.match_quality_part]))
+            return "Poor", f"fits worse than 95% of simulated {group} of similar S/N ({p})"
+        kind, reason = _why(self.match_quality)
+        return kind.capitalize(), reason
 
     def _phases(self):
-        """The spectrum table's heading and rows, number in the input (from 1), date and phase in time order, and the
-        range every phase shares, the peak date's in rest-frame days."""
-        heading = ("Spectrum", "Observed (MJD)", "Phase (rest-frame days from the peak)")
-        dates = [(str(n + 1), f"{mjd:.2f}") for n, mjd in zip(self.spectra_used, self.spectrum_mjd)]
-        if self.phase is None:
-            return heading[:2], dates, ""
+        """The Phases row: the first and last phase in rest-frame days from the peak, and the range each has; the
+        Phase row with one spectrum; none without phases."""
+        given = (self.phase, self.phase_err_high, self.phase_err_low)
         found = [
-            _uncertain(phase, high, low, most=1, signed=True) if np.isfinite([phase, high, low]).all() else ("–", "")
-            for phase, high, low in zip(self.phase, self.phase_err_high, self.phase_err_low)
+            (phase, high, low)
+            for phase, high, low in zip(*([] if values is None else values for values in given))
+            if np.isfinite([phase, high, low]).all()
         ]
-        width = max(len(value) for value, _ in found)
-        rows = [(*date, f"{value:>{width}}") for date, (value, _) in zip(dates, found)]
-        return heading, rows, next((spread for _, spread in found if spread), "")
+        if not found:
+            return []
+        (first, high, low), last = found[0], found[-1][0]
+        value, spread = _uncertain(first, high, low, most=1, signed=True)
+        if len(found) == 1:
+            return [_Row("Phase", value, f"rest-frame days from the peak, {spread[1:-1]}")]
+        value += " to " + _uncertain(last, high, low, most=1, signed=True)[0]
+        return [_Row("Phases", value, f"rest-frame days from the peak, each {spread[1:-1]}")]
+
+    def _score_lines(self, plain=True, paint=None):
+        """The class each of the three scores prefers, as a small table in the value and context columns: "not used"
+        for a part that failed, "no score" for one with no score on the classes and redshifts allowed. None if the
+        result does not give them."""
+        found = (self.network_class, self.shape_class, self.light_curve_class)
+        if all(name is None for name in found):
+            return []
+        paint = paint or (lambda text, part, tone: text)
+        label, heads = "Scores", ["Network", "Shape", "Light curve"]
+        label, heads = (label, heads) if plain else (label.upper(), [head.upper() for head in heads])
+        failed = [self.flags.get(code) for code in ("time_series_failed", "fit_failed", "fit_failed")]
+        values = [
+            (_name(name), "") if name is not None else ("not used" if gone else "no score", "quiet")
+            for name, gone in zip(found, failed)
+        ]
+        cells = [f"{head:<{VALUE}}" for head in heads]
+        return [
+            " " * INDENT + paint((f"{label:<{LABEL}}" + "".join(cells)).rstrip(), "label", ""),
+            (
+                " " * (INDENT + LABEL)
+                + "".join(paint(value, "value", tone) + " " * (VALUE - len(value)) for value, tone in values)
+            ).rstrip(),
+        ]
+
+    def _probability_lines(self, plain=True, paint=None):
+        """The class probabilities as bars after a blank line: every class with 1% or more and at least three,
+        highest first, then a line for the others."""
+        paint = paint or (lambda text, part, tone: text)
+        ranked = [(label, p) for label, p in self._ranked() if p > 0]
+        shown = [(_name(label), p) for n, (label, p) in enumerate(ranked) if n < 3 or p >= 0.01]
+        width = min(max(len(label) for label, _ in shown) + 3, LABEL)
+        shown = [(label if len(label) <= width - 2 else label[: width - 5] + "...", p) for label, p in shown]
+        title = "Class probabilities"
+        lines = ["", " " * INDENT + paint(title if plain else title.upper(), "title", "")]
+        for n, (label, p) in enumerate(shown):
+            bar = _bar(p, BAR)
+            painted = paint(_ascii(bar) if plain else bar, "bar", "top" if n == 0 else "")
+            lines.append(f"{' ' * INDENT}{label:<{width}}{painted}{' ' * (BAR - len(bar))}  {_percent(p):>4}")
+        return lines + ([" " * INDENT + "others <1%"] if len(ranked) > len(shown) else [])
 
     def _detail_lines(self, plain=True, paint=None):
-        """The report block as lines: heading, derived outputs, spectrum table and the phases' shared range."""
+        """The report block as lines: heading, fit and phases, the three scores, the similar supernovae and the class
+        probabilities."""
         paint = paint or (lambda text, part, tone: text)
         head, rows = self._details()
         lines = textwrap.wrap(_ascii(head), WIDTH, break_on_hyphens=False) if plain else [paint(head, "head", "")]
-        lines += _render(rows, plain, paint) + [""]
-        heading, table, spread = self._phases()
-        for n, row in enumerate([heading, *table]):
-            cells = [_ascii(cell) if plain else cell.upper() if n == 0 else cell for cell in row]
-            line = " " * INDENT + "".join(f"{cell:<{(10, 16)[k]}}" if k < 2 else cell for k, cell in enumerate(cells))
-            lines.append(paint(line.rstrip(), "label" if n == 0 else "row", ""))
-        if spread:
-            note = f"Each phase is uncertain by {spread} days, from the peak date."
-            note = _ascii(note) if plain else note
-            lines += [" " * INDENT + paint(part, "context", "") for part in textwrap.wrap(note, WIDTH - INDENT)]
-        return lines
+        lines += _render(rows, plain, paint) + self._score_lines(plain, paint) + _render(self._similar(), plain, paint)
+        return lines + self._probability_lines(plain, paint)
 
     def plot(self, path: str | os.PathLike | None = None, name: str | None = None):
         """Draw the result's figure.
@@ -1018,6 +1140,29 @@ class Classification:
     def top_probability(self) -> float:
         """The probability of the most likely class."""
         return self._ranked()[0][1]
+
+    @property
+    def group_probabilities(self) -> dict[str, float]:
+        """The probability of each group of classes (`strider.posterior.GROUPS`), the sum of its classes'."""
+        found = {}
+        for group, probability in zip(class_groups(self.class_probabilities), self.class_probabilities.values()):
+            found[group] = found.get(group, 0.0) + probability
+        return found
+
+    @property
+    def group(self) -> str:
+        """The most likely group of classes."""
+        return max(self.group_probabilities.items(), key=lambda item: item[1])[0]
+
+    @property
+    def group_probability(self) -> float:
+        """The probability of the most likely group."""
+        return max(self.group_probabilities.values())
+
+    @property
+    def closest_match_group(self) -> str:
+        """The closest match's group, the one the group confidence is read for; it may not be `group`."""
+        return class_groups([self.closest_match[0]])[0]
 
     @property
     def second_class(self) -> str | None:
@@ -1062,13 +1207,17 @@ class Classification:
             "top_probability": self.top_probability,
             "second_class": self.second_class,
             "second_probability": self.second_probability,
+            "group": self.group,
+            "group_probability": self.group_probability,
+            "group_probabilities": self.group_probabilities,
+            "closest_match_group": self.closest_match_group,
         }
         return _json_safe(
             summary
             | found
             | {
                 "redshift_peaks": [{"redshift": z, "probability": p} for z, p in self.redshift_peaks],
-                "best_match": {"class": self.best_match[0], "redshift": self.best_match[1]},
+                "closest_match": {"class": self.closest_match[0], "redshift": self.closest_match[1]},
                 "redshift_ia": ia.redshift,
                 "redshift_ia_err_high": ia.redshift_err_high,
                 "redshift_ia_err_low": ia.redshift_err_low,
@@ -1162,7 +1311,7 @@ def iter_spectra(
     ----------
     path : str or path-like
         A parquet file with one row per spectrum (``wavelength``, ``flux`` and ``error`` as lists) or one row per
-        pixel; docs/usage.rst gives its columns. Each object's rows must be together.
+        pixel; the documentation (docs/ in the repository) gives its columns. Each object's rows must be together.
     columns : dict of str to str, optional
         The file's name for any of STRIDER's columns, such as ``{"object_id": "SNID", "error": "flux_error"}``.
     wavelength_unit : str
@@ -1226,7 +1375,9 @@ class _SpectraTable:
         if unknown:
             raise ValueError(f"cannot map {', '.join(unknown)}: STRIDER's column names are {', '.join(names)}")
         present = set(self.file.schema_arrow.names)
-        absent = [f"{name}={column}" for name, column in columns.items() if column not in present]
+        absent = [
+            f"{name}={column}" for name, column in columns.items() if column is not None and column not in present
+        ]
         if absent:
             raise ValueError(f"{self.path} has no column for {', '.join(absent)}")
         empty = {field.name for field in self.file.schema_arrow if pa.types.is_null(field.type)}
@@ -1454,6 +1605,9 @@ def read_transient(
             continue
         if name not in COLUMNS:
             raise ValueError(f"cannot map {name}: STRIDER's column names are {', '.join(COLUMNS)}")
+        if column is None:  # not read
+            found = {key: values for key, values in found.items() if str(key).strip().lower() not in COLUMNS[name]}
+            continue
         if column not in found:
             raise ValueError(f"{path} has no column for {name}={column}")
         found[name] = found.pop(column)
@@ -1590,33 +1744,38 @@ def results_schema(model, summary: bool = False):
     fields += [
         ("class_confidence", pa.string()),
         ("confidence_gap", pa.float64()),
-        ("best_match_class", pa.string()),
-        ("best_match_redshift", pa.float64()),
-        ("next_best_class", pa.string()),
+        ("closest_match_class", pa.string()),
+        ("closest_match_redshift", pa.float64()),
+        ("runner_up_class", pa.string()),
         ("group", pa.string()),
+        ("group_probability", pa.float64()),
+        ("closest_match_group", pa.string()),
         ("group_confidence", pa.string()),
         ("group_confidence_gap", pa.float64()),
         ("warnings", text),
         ("snr_per_100A", pa.float64()),
         ("days_observed", pa.float64()),
     ]
-    fields += [(name, pa.bool_()) for name in FLAGS]
+    fields += [(name, pa.string()) for name in ("network_class", "shape_class", "light_curve_class")]
+    fields += [(name, pa.bool_()) for name in WARNING_CODES]
     fields += [
         ("derived_class", pa.string()),
         ("derived_redshift", pa.float64()),
         ("peak_unreliable_reason", pa.string()),
     ]
-    fields += ranged("sn_ia_x1", "sn_ia_c") + [("sn_ia_status", pa.string())]
-    fields += ranged("ebv") + [("ebv_upper_limit", pa.bool_()), ("p_dusty", pa.float64()), ("ebv_status", pa.string())]
     fields += [
         ("closest_templates", text),
         ("closest_template_weights", numbers),
         ("match_quality", pa.string()),
         ("match_quality_p", pa.float64()),
         ("match_quality_part", pa.string()),
-        ("noise_scale", pa.float64()),
+        ("match_quality_group", pa.string()),
+        ("error_scale", pa.float64()),
     ]
     fields += [(f"{kind}_{name}", pa.float64()) for kind in ("probability", "equal_prior") for name in model.classes]
+    fields += [
+        (f"group_probability_{_column(name)}", pa.float64()) for name in dict.fromkeys(class_groups(model.classes))
+    ]
     fields.append(("spectra_used", pa.string() if summary else pa.list_(pa.int64())))
     fields += [(name, numbers) for name in ("spectrum_mjd", "phase", "phase_err_high", "phase_err_low")]
     fields += [
@@ -1717,38 +1876,40 @@ def results_table(
                 **ranged(result, "peak_mjd"),
                 "class_confidence": result.class_confidence,
                 "confidence_gap": result.confidence_gap,
-                "best_match_class": result.best_match[0],
-                "best_match_redshift": result.best_match[1],
-                "next_best_class": result.next_best_class,
+                "closest_match_class": result.closest_match[0],
+                "closest_match_redshift": result.closest_match[1],
+                "runner_up_class": result.runner_up_class,
                 "group": result.group,
+                "group_probability": result.group_probability,
+                "closest_match_group": result.closest_match_group,
                 "group_confidence": result.group_confidence,
                 "group_confidence_gap": result.group_confidence_gap,
                 "warnings": listed(result.warnings, "warnings"),
                 "snr_per_100A": result.snr_per_100A,
                 "days_observed": result.days_observed,
-                **{name: result.flags.get(name) for name in FLAGS},
+                "network_class": result.network_class,
+                "shape_class": result.shape_class,
+                "light_curve_class": result.light_curve_class,
+                **{
+                    code: result.flags.get(code) if code in FLAGS else code in result.warning_codes
+                    for code in WARNING_CODES
+                },
                 "derived_class": result.derived_class,
                 "derived_redshift": result.derived_redshift,
                 "peak_unreliable_reason": result.peak_unreliable_reason,
-                **ranged(result, "sn_ia_x1"),
-                **ranged(result, "sn_ia_c"),
-                "sn_ia_status": result.sn_ia_status,
-                **ranged(result, "ebv"),
-                "ebv_upper_limit": result.ebv_upper_limit,
-                "p_dusty": result.p_dusty,
-                "ebv_status": result.ebv_status,
                 "closest_templates": listed(names, "closest_templates"),
                 "closest_template_weights": listed(weights, "closest_template_weights"),
                 "match_quality": result.match_quality,
                 "match_quality_p": result.match_quality_p,
                 "match_quality_part": result.match_quality_part,
-                "noise_scale": result.noise_scale,
+                "match_quality_group": result.match_quality_group,
+                "error_scale": result.error_scale,
                 "spectra_used": listed(result.spectra_used, "spectra_used"),
                 "spectrum_mjd": listed(result.spectrum_mjd, "spectrum_mjd"),
                 "phase": listed(result.phase, "phase"),
                 "phase_err_high": listed(result.phase_err_high, "phase_err_high"),
                 "phase_err_low": listed(result.phase_err_low, "phase_err_low"),
-                "spectra_dropped": listed(  # numbered from 1, as the report numbers the spectra
+                "spectra_dropped": listed(  # numbered from 1 in the input's order, as --drop-spectra takes them
                     [f"spectrum {index + 1}: {reason}" for index, reason in result.spectra_dropped.items()],
                     "spectra_dropped",
                 ),
@@ -1770,11 +1931,17 @@ def results_table(
             }
             | {f"probability_{name}": value for name, value in result.class_probabilities.items()}
             | {f"equal_prior_{name}": value for name, value in result.equal_prior_probabilities.items()}
+            | {f"group_probability_{_column(name)}": value for name, value in result.group_probabilities.items()}
         )
     schema = results_schema(model, summary)
     return pa.Table.from_pylist(
         [_json_safe({name: row.get(name) for name in schema.names}) for row in rows], schema=schema
     )
+
+
+def _column(name):
+    """A name as part of a column name: spaces and hyphens as underscores."""
+    return re.sub(r"[\s-]+", "_", name)
 
 
 def _given_numbers(given):
